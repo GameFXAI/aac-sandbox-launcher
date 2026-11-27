@@ -507,6 +507,7 @@ pub fn valid_token(t: &str) -> bool {
     t.len() == 64 && t.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+#[derive(Default)]
 pub struct Launch {
     pub username: String,
     pub token: String,
@@ -515,14 +516,40 @@ pub struct Launch {
     pub lang: String,
     /// 0 = the client's own default (1237)
     pub login_port: u16,
+    /// the server's straight-in login: the client enters the world with no server select
+    pub quick: Option<crate::net::QuickLaunch>,
+    /// Jump into ArcheAge: Start Game is pressed for the last played character by itself, straight on into the fight
+    /// (see `JUMP_IN_ENV`)
+    pub jump_in: bool,
 }
 
-/// The command line the client gets (the token is in it: never log this).
+/// Set on the client's process for a Jump into ArcheAge, to the start's unix time. The art pack's character-select
+/// script (aaemu35 Tools/branding/login_jump_in.lua) presses Start Game when it sees it, within five minutes of that
+/// time and once per game. (The client's own `+character_auto_select` never fires without the login movie.)
+pub const JUMP_IN_ENV: &str = "AA_REPLAY_JUMP_IN";
+
+/// The environment for this start beyond `client_env`: the Jump into ArcheAge mark.
+pub fn launch_env(l: &Launch, now: SystemTime) -> Vec<(String, String)> {
+    if !l.jump_in {
+        return Vec::new();
+    }
+    let secs = now.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    vec![(JUMP_IN_ENV.to_string(), secs.to_string())]
+}
+
+/// The command line the client gets (the token or the code is in it: never log this). With the server's quick code
+/// the client logs in with `-l <id> <code> <world>` (its own straight-in login: no server select); otherwise with the
+/// account name and the ticket.
 pub fn client_args(l: &Launch) -> Vec<String> {
-    let mut a: Vec<String> = ["-r", "+auth_ip", &l.login_ip, "-uid", &l.username, "-token", &l.token, "--lang", &l.lang, "+cl_serveraddr", &l.game_ip]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let world;
+    let login: Vec<&str> = match &l.quick {
+        Some(q) => {
+            world = q.world.to_string();
+            vec!["-r", "-l", &q.id, &q.code, &world, "+auth_ip", &l.login_ip]
+        }
+        None => vec!["-r", "+auth_ip", &l.login_ip, "-uid", &l.username, "-token", &l.token],
+    };
+    let mut a: Vec<String> = login.into_iter().chain(["--lang", &l.lang, "+cl_serveraddr", &l.game_ip]).map(|s| s.to_string()).collect();
     if l.login_port != 0 {
         a.push("+auth_port".into());
         a.push(l.login_port.to_string());
@@ -574,7 +601,7 @@ pub fn play(paths: &Paths, aac: Option<&AacInstall>, mode: Mode, l: &Launch) -> 
     for k in &remove {
         cmd.env_remove(k);
     }
-    for (k, v) in &set {
+    for (k, v) in set.iter().chain(launch_env(l, SystemTime::now()).iter()) {
         cmd.env(k, v);
     }
     cmd.spawn().map_err(|e| format!("cannot start the client: {e}"))
@@ -914,9 +941,17 @@ mod tests {
         assert_eq!(get("AAC_NO_CRASH_UPLOAD"), "1");
         assert_eq!(get("AAC_NO_PERF_UPLOAD"), "1");
         assert!(remove.contains(&"SteamAppId".to_string()));
-        let args = client_args(&Launch { username: "u".into(), token: "t".into(), login_ip: "1.2.3.4".into(), game_ip: "5.6.7.8".into(), lang: "en_us".into(), login_port: 0 });
+        let args = client_args(&Launch { username: "u".into(), token: "t".into(), login_ip: "1.2.3.4".into(), game_ip: "5.6.7.8".into(), lang: "en_us".into(), ..Default::default() });
         assert_eq!(args.join(" "), "-r +auth_ip 1.2.3.4 -uid u -token t --lang en_us +cl_serveraddr 5.6.7.8");
-        let args = client_args(&Launch { username: "u".into(), token: "t".into(), login_ip: "1.2.3.4".into(), game_ip: "1.2.3.4".into(), lang: "en_us".into(), login_port: 2237 });
+        let args = client_args(&Launch { username: "u".into(), token: "t".into(), login_ip: "1.2.3.4".into(), game_ip: "1.2.3.4".into(), lang: "en_us".into(), login_port: 2237, ..Default::default() });
         assert!(args.join(" ").ends_with("+cl_serveraddr 1.2.3.4 +auth_port 2237"));
+        // the server's quick code: the client's straight-in login
+        let quick = crate::net::QuickLaunch { id: "81269".into(), code: "abcDEF1234".into(), world: 1 };
+        let jump = Launch { username: "u".into(), token: "t".into(), login_ip: "1.2.3.4".into(), game_ip: "1.2.3.4".into(), lang: "en_us".into(), quick: Some(quick), jump_in: true, ..Default::default() };
+        assert_eq!(client_args(&jump).join(" "), "-r -l 81269 abcDEF1234 1 +auth_ip 1.2.3.4 --lang en_us +cl_serveraddr 1.2.3.4");
+        // Jump into ArcheAge: the start's unix time for the character-select script; nothing on a plain Play
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        assert_eq!(launch_env(&jump, at), vec![(JUMP_IN_ENV.to_string(), "1800000000".to_string())]);
+        assert!(launch_env(&Launch { jump_in: false, ..Default::default() }, at).is_empty());
     }
 }

@@ -98,6 +98,27 @@ pub struct Ticket {
     /// with "remember me": the remembered sign-in, sent later in place of the password. Never log it either.
     #[serde(default)]
     pub session: Option<String>,
+    /// the straight-in login, when the server offers it (see `QuickLaunch`)
+    #[serde(default)]
+    pub launch: Option<QuickLaunch>,
+}
+
+/// The server's one-time code for the client's straight-in login: started with `-l <id> <code> <world>` the client
+/// enters that world straight from the world list (no server select). The client takes at most 10 digits for the id
+/// and exactly 10 letters or digits for the code. A code like a ticket: never log it.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct QuickLaunch {
+    pub id: String,
+    pub code: String,
+    pub world: u8,
+}
+
+impl QuickLaunch {
+    /// In the form the client can take; anything else is not used (the ticket login goes on as before).
+    pub fn usable(&self) -> bool {
+        (1..=10).contains(&self.id.len()) && self.id.chars().all(|c| c.is_ascii_digit())
+            && self.code.len() == 10 && self.code.chars().all(|c| c.is_ascii_alphanumeric()) && self.world >= 1
+    }
 }
 
 /// How the player proves the account: the password typed now, or a remembered sign-in.
@@ -203,7 +224,8 @@ pub fn login(server: &Server, username: &str, cred: Cred, remember: bool) -> Res
     let mut body = serde_json::json!({ "username": username, "remember": remember, "device": device });
     cred.put(&mut body);
     let r = agent().post(&format!("{}/api/login", api_url(server)?)).send_json(body).map_err(failed)?;
-    let t: Ticket = r.into_json().map_err(|e| format!("the server's answer was not understood: {e}"))?;
+    let mut t: Ticket = r.into_json().map_err(|e| format!("the server's answer was not understood: {e}"))?;
+    t.launch = t.launch.filter(QuickLaunch::usable);
     if !crate::core::valid_token(&t.ticket) {
         return Err("the server's ticket is not in the expected form".into());
     }
@@ -391,6 +413,23 @@ pub fn delete_replay(server: &Server, username: &str, cred: Cred, n: i32) -> Res
         ureq::Error::Status(404, r) => match r.into_json::<Failure>().unwrap_or_default().error.as_str() {
             "NoSuchReplay" => explain("NoSuchReplay"),
             _ => "this server has no replay library yet".to_string(),
+        },
+        e => failed(e),
+    })?;
+    Ok(())
+}
+
+/// Jump into ArcheAge on one of the account's own recordings (POST /api/replays/watch), asked right before the game
+/// starts: the server checks it is this account's and has the game server start it as the character enters the world,
+/// straight from the login into the fight. A server without the endpoint answers 404 with no known error: Err, and
+/// the caller falls back to leaving the number for the game's replay player.
+pub fn watch_replay(server: &Server, username: &str, cred: Cred, n: i32) -> Result<(), String> {
+    let mut body = serde_json::json!({ "username": username, "n": n });
+    cred.put(&mut body);
+    agent().post(&format!("{}/api/replays/watch", api_url(server)?)).send_json(body).map_err(|e| match e {
+        ureq::Error::Status(404, r) => match r.into_json::<Failure>().unwrap_or_default().error.as_str() {
+            "NoSuchReplay" => explain("NoSuchReplay"),
+            _ => "this server cannot start a replay at the login yet".to_string(),
         },
         e => failed(e),
     })?;

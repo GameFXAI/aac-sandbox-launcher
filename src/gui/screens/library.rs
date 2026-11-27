@@ -19,7 +19,7 @@ use eframe::egui::{self, Align, Align2, Color32, Layout, Rect, RichText, Sense, 
 use std::time::{Duration, Instant};
 
 /// How long a Jump into ArcheAge waits for the game to start before it is dropped (setup or sign-in failed meanwhile).
-const WATCH_FOR: Duration = Duration::from_secs(300);
+pub(in crate::gui) const WATCH_FOR: Duration = Duration::from_secs(300);
 
 const VISIBILITY: [&str; 3] = ["All visibility", "Private", "Shared"];
 const SORTS: [&str; 3] = ["Newest first", "Oldest first", "Longest first"];
@@ -42,6 +42,9 @@ pub struct Lib {
     pub pending: Option<(i32, Instant)>,
     /// the recording the game was started for (the inspector says it opens once in the world)
     pub launched: Option<i32>,
+    /// the recording the server agreed to start as the character enters the world (POST /api/replays/watch): no
+    /// file is left for the game's replay player then, or it would start the fight a second time
+    pub at_login: Option<i32>,
     /// a Jump into ArcheAge that did not get the game started: which recording, and why
     pub failed: Option<(i32, String)>,
     /// the last thing pressed came to this: Ok(what to say) or Err(what went wrong)

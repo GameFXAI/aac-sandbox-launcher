@@ -45,6 +45,10 @@ pub enum Event {
     Library(Result<net::Library, String>),
     /// a Library delete: the recording's number, and what the server said
     ReplayDeleted(i32, Result<(), String>),
+    /// Jump into ArcheAge: the server starts this recording as the character enters the world (sent before Ticket)
+    WatchAtLogin(i32),
+    /// the server's straight-in login code for the coming start (sent before Ticket)
+    QuickLogin(Option<net::QuickLaunch>),
     /// sharing, friends and the guild (screens/shares.rs)
     Shares(super::screens::shares::ShareEvent),
     /// a recording's real picture came (None: there is none, or it could not be read)
@@ -210,6 +214,8 @@ impl App {
                 }
                 Event::Library(r) => self.library_came(r),
                 Event::ReplayDeleted(n, r) => self.replay_deleted(n, r),
+                Event::WatchAtLogin(n) => self.lib.at_login = Some(n),
+                Event::QuickLogin(q) => self.quick = q,
                 Event::Shares(e) => self.shares_came(e),
                 Event::Picture(key, img) => self.thumbs.arrived(ctx, key, img),
                 Event::RecSent(r) => {

@@ -134,7 +134,7 @@ fn go(args: &[String]) -> Result<(), String> {
                 (None, Some(p), Server::Direct(_)) => (user, token_from_password(&p)),
                 _ => return Err("--password or --token is required".into()),
             };
-            let l = Launch { username: user.clone(), token, login_ip: address.clone(), game_ip: address, lang: cfg.lang.clone(), login_port: cfg.login_port };
+            let l = Launch { username: user.clone(), token, login_ip: address.clone(), game_ip: address, lang: cfg.lang.clone(), login_port: cfg.login_port, ..Default::default() };
             let started = SystemTime::now();
             let mut child = play(&paths, a.as_ref(), cfg.mode, &l)?;
             cfg.username = user;

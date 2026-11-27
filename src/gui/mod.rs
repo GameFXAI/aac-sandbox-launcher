@@ -225,6 +225,8 @@ struct App {
     xfer: Xfer,
     /// what went wrong with the last thing the player pressed: shown in the status bar until the next press
     hint: Option<String>,
+    /// the server's straight-in login code for the coming start (net.rs QuickLaunch), taken by that start
+    quick: Option<crate::net::QuickLaunch>,
     /// integrity.rs: this exe is not the build that was installed here (kept for the whole run)
     modified: Option<&'static str>,
     /// the server's answer to /api/info: Ok(name) when it is up
@@ -319,6 +321,7 @@ impl App {
             confirm: None,
             xfer: Xfer::default(),
             hint: None,
+            quick: None,
             modified,
             server_up: None,
             remember: true,

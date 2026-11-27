@@ -4,6 +4,7 @@
 
 use super::events::Event;
 use super::App;
+use super::screens::library::WATCH_FOR;
 use crate::core::*;
 use crate::net::{self, Server};
 use crate::{addons, install, recorder, signin, update, vault};
@@ -149,6 +150,9 @@ impl App {
             self.asking = true;
             self.say("Signing in…");
             let (tx, paths, remember) = (self.tx.clone(), self.paths.clone(), self.remember && self.saved.is_none());
+            // Jump into ArcheAge: the recording, for the server to start at the login
+            let watch = self.lib.pending.as_ref().filter(|(_, at)| at.elapsed() < WATCH_FOR).map(|(n, _)| *n);
+            self.lib.at_login = None;
             std::thread::spawn(move || {
                 // the server's addons first: a ticket is only good for two minutes
                 match addons::ensure(&paths, &server) {
@@ -169,7 +173,24 @@ impl App {
                         return;
                     }
                 }
-                let _ = tx.send(Event::Ticket(net::login(&server, &username, secret.cred(), remember).map(|t| (t.username, t.ticket, t.session))));
+                let ticket = net::login(&server, &username, secret.cred(), remember).map(|t| {
+                    // the straight-in login, before the ticket (the window keeps it for this start only)
+                    let _ = tx.send(Event::QuickLogin(t.launch.clone()));
+                    (t.username, t.ticket, t.session)
+                });
+                // signed in: the server is asked to start the recording as the character enters the world (straight
+                // from the login into the fight); an older server leaves it to the game's replay player as before
+                if let (Ok(_), Some(n)) = (&ticket, watch) {
+                    match net::watch_replay(&server, &username, secret.cred(), n) {
+                        Ok(()) => {
+                            let _ = tx.send(Event::WatchAtLogin(n));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Event::Line(format!("replay {n}: the server will not start it at the login ({e}); the game's replay player opens it")));
+                        }
+                    }
+                }
+                let _ = tx.send(Event::Ticket(ticket));
             });
             return;
         }
@@ -249,12 +270,16 @@ impl App {
             Ok(a) => a,
             Err(e) => return self.say(e),
         };
-        let l = Launch { username, token, login_ip: address.clone(), game_ip: address, lang: self.cfg.lang.clone(), login_port: self.cfg.login_port };
+        // the server's straight-in login for this start (no server select)
+        let quick = self.quick.take();
         // a Watch from the Library: the recording for the game's replay player, written after the server's addons
         // went in (they replace its folder); a plain Play leaves none from before
         let watch = self.lib.take_pending();
         self.lib.launched = watch;
-        match crate::library::set_pending_watch(&self.paths, watch) {
+        // the server starts it as the character enters the world: nothing for the replay player, or it would start twice
+        let by_server = watch.is_some() && std::mem::take(&mut self.lib.at_login) == watch;
+        match crate::library::set_pending_watch(&self.paths, if by_server { None } else { watch }) {
+            Ok(()) if by_server => self.say(format!("the game goes straight into replay {} as it enters the world", watch.unwrap())),
             Ok(()) if watch.is_some() => self.say(format!("the game opens replay {} once it is in the world", watch.unwrap())),
             Ok(()) => {}
             Err(e) if watch.is_some() => {
@@ -263,6 +288,9 @@ impl App {
             }
             Err(e) => self.say(format!("replay: an old request could not be removed: {e}")),
         }
+        // a Jump into ArcheAge also presses Start Game by itself (the art pack's character-select script), so the
+        // game goes from the launcher into the fight without a click
+        let l = Launch { username, token, login_ip: address.clone(), game_ip: address, lang: self.cfg.lang.clone(), login_port: self.cfg.login_port, quick, jump_in: watch.is_some() };
         match play(&self.paths, aac.as_ref(), self.cfg.mode, &l) {
             Ok(c) => {
                 self.say(format!("client started (pid {})", c.id()));
