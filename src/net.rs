@@ -132,7 +132,9 @@ impl Cred<'_> {
     /// The fields a request carries for it.
     pub(crate) fn put(&self, body: &mut serde_json::Value) {
         match self {
-            Cred::Password(p) => body["password"] = (*p).into(),
+            // spaces or a line end picked up with a pasted password are never part of it (2026-11-27: a tester's
+            // paste brought one along and the sign-in said "wrong password"); sign-up trims the same way
+            Cred::Password(p) => body["password"] = p.trim().into(),
             Cred::Session(s) => body["session"] = (*s).into(),
         }
     }
@@ -213,7 +215,7 @@ pub fn signup(server: &Server, username: &str, password: &str, invite: &str) -> 
     struct Made {
         username: String,
     }
-    let body = serde_json::json!({ "username": username, "password": password, "invite": invite.trim() });
+    let body = serde_json::json!({ "username": username.trim(), "password": password.trim(), "invite": invite.trim() });
     let r = agent().post(&format!("{}/api/signup", api_url(server)?)).send_json(body).map_err(failed)?;
     r.into_json::<Made>().map(|m| m.username).map_err(|e| format!("the server's answer was not understood: {e}"))
 }
@@ -221,7 +223,7 @@ pub fn signup(server: &Server, username: &str, password: &str, invite: &str) -> 
 /// Signs in for a launch ticket. With `remember` and a password, the server also gives a remembered sign-in.
 pub fn login(server: &Server, username: &str, cred: Cred, remember: bool) -> Result<Ticket, String> {
     let device = std::env::var("COMPUTERNAME").unwrap_or_default();
-    let mut body = serde_json::json!({ "username": username, "remember": remember, "device": device });
+    let mut body = serde_json::json!({ "username": username.trim(), "remember": remember, "device": device });
     cred.put(&mut body);
     let r = agent().post(&format!("{}/api/login", api_url(server)?)).send_json(body).map_err(failed)?;
     let mut t: Ticket = r.into_json().map_err(|e| format!("the server's answer was not understood: {e}"))?;
@@ -605,6 +607,14 @@ mod tests {
         let sent = h.join().unwrap();
         assert!(sent.starts_with("POST /api/login "));
         assert!(sent.contains(r#""username":"friend""#) && sent.contains(r#""password":"long enough""#));
+    }
+
+    #[test]
+    fn a_pasted_name_and_password_lose_their_spaces_and_line_end() {
+        let (s, h) = serve_once("200 OK", r#"{"username":"Friend","ticket":"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff","expiresIn":120}"#);
+        login(&s, " friend ", Cred::Password(" long enough\r\n"), false).unwrap();
+        let sent = h.join().unwrap();
+        assert!(sent.contains(r#""username":"friend""#) && sent.contains(r#""password":"long enough""#), "{sent}");
     }
 
     #[test]
