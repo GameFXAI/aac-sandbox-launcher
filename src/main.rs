@@ -17,6 +17,7 @@ mod net;
 mod pak;
 mod recorder;
 mod recording;
+mod sessions;
 mod settings;
 mod shares;
 mod signin;

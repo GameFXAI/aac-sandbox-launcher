@@ -195,13 +195,23 @@ fn go(args: &[String]) -> Result<(), String> {
                     let server = server()?;
                     let saved = crate::signin::load(&paths).filter(|s| s.server == cfg.login_ip.trim());
                     let (user, token, password) = (opt(args, "--user"), opt(args, "--token"), opt(args, "--password"));
-                    let n = match (&user, &token, &password, &saved) {
-                        (Some(u), Some(t), _, _) => recorder::send(&paths, &server, u, net::Cred::Session(t))?,
-                        (Some(u), None, Some(p), _) => recorder::send(&paths, &server, u, net::Cred::Password(p))?,
-                        (None, _, _, Some(s)) => recorder::send(&paths, &server, &s.username, net::Cred::Session(&s.session))?,
+                    let (u, cred) = match (&user, &token, &password, &saved) {
+                        (Some(u), Some(t), _, _) => (u.as_str(), net::Cred::Session(t)),
+                        (Some(u), None, Some(p), _) => (u.as_str(), net::Cred::Password(p)),
+                        (None, _, _, Some(s)) => (s.username.as_str(), net::Cred::Session(&s.session)),
                         _ => return Err("sign in with \"Remember me\" in the launcher, or pass --user and --password".into()),
                     };
+                    let n = recorder::send(&paths, &server, u, cred)?;
                     println!("{n} fight{} sent to your replays", if n == 1 { "" } else { "s" });
+                    // then the whole play sessions, part by part (an upload cut off goes on next time)
+                    let say = |l: String| {
+                        log_line(&paths, &format!("recorder: {l}"));
+                        println!("{l}");
+                    };
+                    match crate::sessions::send(&paths, &server, u, cred, &say) {
+                        Ok(n) => println!("{n} whole session{} sent to your library", if n == 1 { "" } else { "s" }),
+                        Err(e) => println!("whole sessions not sent yet: {e}"),
+                    }
                 }
                 Some(x) => return Err(format!("recorder {x}: the commands are setup, on, off, admin, remove, status and send")),
             }

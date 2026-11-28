@@ -164,7 +164,12 @@ pub fn explain(code: &str) -> String {
         "BadReplay" => "the server could not read that recording as a fight".into(),
         "NoSuchReplay" => "that replay is not on the server any more".into(),
         "NoSuchShare" => "that share is gone, or no longer shared with you".into(),
-        "" => "the server refused the request".into(),
+        "NoSessionStorage" => "this server does not keep whole sessions yet".into(),
+        "BadRecording" => "the server could not use that recording as a session".into(),
+        "PartsMissing" => "the server is still missing parts of the session".into(),
+        "NoSuchUpload" => "the server no longer has that unfinished upload: it starts again".into(),
+        "NoSuchSession" => "that session is not on the server any more".into(),
+        "" =>"the server refused the request".into(),
         other => format!("the server refused the request ({other})"),
     }
 }
@@ -387,6 +392,27 @@ pub struct Library {
     /// where "Upgrade" points; empty: no button
     pub upgrade_url: String,
     pub replays: Vec<Replay>,
+    /// whole play sessions (sessions.rs uploads them), newest first; empty on a server from before them
+    pub sessions: Vec<Session>,
+    /// how many sessions the plan keeps, and for how many days (0: not stated)
+    pub session_cap: u32,
+    pub session_days: u32,
+}
+
+/// One of the account's whole play sessions, as the server lists it. `n` is its stable number, as with a fight.
+#[derive(Clone, Debug, Deserialize, Serialize, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Session {
+    pub n: i32,
+    pub title: String,
+    /// when it started, Unix milliseconds
+    pub when: i64,
+    pub duration_ms: i64,
+    pub bytes: u64,
+    /// when the server drops it, Unix milliseconds (0: not stated)
+    pub expires_at: i64,
+    /// beyond the plan's cap: the next session that comes in drops it
+    pub over_cap: bool,
 }
 
 impl Library {
@@ -459,6 +485,200 @@ pub fn watch_share(server: &Server, username: &str, cred: Cred, share: i64) -> R
     })?;
     let g: Granted = r.into_json().map_err(|e| format!("the server's answer was not understood: {e}"))?;
     Ok(g.expires_in)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Whole play sessions (sessions.rs): start, PUT the parts to the address the server gave, finish
+// ---------------------------------------------------------------------------------------------------------------
+
+/// What can go wrong with a session upload, sorted by what the uploader does next.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SessionErr {
+    /// 409 on finish: run start again with the token and send these parts
+    PartsMissing(Vec<u32>),
+    /// 404 on finish: the upload is gone; start again without a token
+    NoSuchUpload,
+    /// 400: never accepted, do not try again (the server's detail)
+    BadRecording(String),
+    /// anything to try again later with the same token: no network, the server or its storage busy or offline, a
+    /// refused sign-in, an answer not understood
+    Later(String),
+}
+
+impl std::fmt::Display for SessionErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SessionErr::PartsMissing(m) => write!(f, "{} ({} part{})", explain("PartsMissing"), m.len(), if m.len() == 1 { "" } else { "s" }),
+            SessionErr::NoSuchUpload => f.write_str(&explain("NoSuchUpload")),
+            SessionErr::BadRecording(d) if d.is_empty() => f.write_str(&explain("BadRecording")),
+            SessionErr::BadRecording(d) => write!(f, "{}: {d}", explain("BadRecording")),
+            SessionErr::Later(s) => f.write_str(s),
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SessionFailure {
+    error: String,
+    detail: String,
+    missing: Vec<u32>,
+}
+
+fn session_failed(e: ureq::Error) -> SessionErr {
+    match e {
+        ureq::Error::Status(code, r) => {
+            let f = r.into_json::<SessionFailure>().unwrap_or_default();
+            match (code, f.error.as_str()) {
+                (_, "BadRecording") => SessionErr::BadRecording(f.detail.trim().chars().take(300).collect()),
+                (_, "PartsMissing") => SessionErr::PartsMissing(f.missing),
+                (_, "NoSuchUpload") => SessionErr::NoSuchUpload,
+                (404, "") => SessionErr::Later("this server does not keep whole sessions yet".into()),
+                (_, c) => SessionErr::Later(explain(c)),
+            }
+        }
+        ureq::Error::Transport(t) => SessionErr::Later(format!("cannot reach the server: {t}")),
+    }
+}
+
+fn not_understood(e: impl std::fmt::Display) -> SessionErr {
+    SessionErr::Later(format!("the server's answer was not understood: {e}"))
+}
+
+/// One part of a session upload as start lists it: part n covers bytes [(n-1)*partBytes, min(n*partBytes, size)).
+#[derive(Clone, Debug, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct SessionPart {
+    pub n: u32,
+    /// an absolute presigned address, or a path from "/" on the account API
+    pub url: String,
+    /// the store already has it (a resumed upload)
+    pub done: bool,
+}
+
+/// The server's answer to start: `already` (the account has this file), or the upload with its parts.
+#[derive(Clone, Debug, Deserialize, Default, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SessionStart {
+    pub already: bool,
+    /// the upload's token: kept on this PC to resume, sent back to start and finish (only ever in a JSON body)
+    pub upload: String,
+    pub part_bytes: u64,
+    /// how long the part addresses are good for, seconds
+    pub expires_in: u64,
+    pub parts: Vec<SessionPart>,
+}
+
+/// Starts (or, with the token of an earlier start for the same file, resumes) a session upload
+/// (POST /api/sessions/start).
+pub fn session_start(server: &Server, username: &str, cred: Cred, sha256: &str, size: u64, upload: Option<&str>) -> Result<SessionStart, SessionErr> {
+    let mut body = serde_json::json!({ "username": username, "sha256": sha256, "size": size });
+    if let Some(u) = upload.filter(|u| !u.is_empty()) {
+        body["upload"] = u.into();
+    }
+    cred.put(&mut body);
+    let base = api_url(server).map_err(SessionErr::Later)?;
+    let r = agent().post(&format!("{base}/api/sessions/start")).send_json(body).map_err(session_failed)?;
+    let s: SessionStart = r.into_json().map_err(not_understood)?;
+    if !s.already && (s.upload.is_empty() || s.part_bytes == 0) {
+        return Err(not_understood("no upload in it"));
+    }
+    Ok(s)
+}
+
+/// Where a part goes: the server's absolute address (https, or http to this PC alone), or a path from "/" joined to
+/// the account API's address. Anything else is refused.
+pub fn part_url(server: &Server, url: &str) -> Result<String, String> {
+    let bad = || "the server named a place for the session this launcher will not send to".to_string();
+    if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(bad());
+    }
+    if url.starts_with('/') {
+        if url.starts_with("//") {
+            return Err(bad());
+        }
+        return Ok(format!("{}{url}", api_url(server)?));
+    }
+    match Server::parse(url) {
+        Ok(Server::Api { .. }) => Ok(url.to_string()),
+        _ => Err(bad()),
+    }
+}
+
+/// The agent for a part: 8 MiB on a slow uplink takes minutes, so it gets its own generous limits (each read or
+/// write may stall two minutes, the whole part half an hour). Redirects are still not followed.
+fn part_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(120))
+        .timeout_write(Duration::from_secs(120))
+        .timeout(Duration::from_secs(30 * 60))
+        .redirects(0)
+        .build()
+}
+
+/// PUTs one part's bytes to the address start gave (no credentials: the address is the grant).
+pub fn session_put_part(server: &Server, url: &str, bytes: &[u8]) -> Result<(), SessionErr> {
+    let to = part_url(server, url).map_err(SessionErr::Later)?;
+    part_agent().put(&to).set("Content-Type", "application/octet-stream").send_bytes(bytes).map_err(|e| match e {
+        ureq::Error::Status(code, _) => SessionErr::Later(format!("the session store refused a part ({code}): it is sent again next time")),
+        ureq::Error::Transport(t) => SessionErr::Later(format!("cannot reach the session store: {t}")),
+    })?;
+    Ok(())
+}
+
+/// Ends an upload whose parts are all sent (POST /api/sessions/finish). The answer is the bytes the server took.
+pub fn session_finish(server: &Server, username: &str, cred: Cred, upload: &str) -> Result<u64, SessionErr> {
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Finished {
+        accepted: bool,
+        bytes: u64,
+    }
+    let mut body = serde_json::json!({ "username": username, "upload": upload });
+    cred.put(&mut body);
+    let base = api_url(server).map_err(SessionErr::Later)?;
+    let r = ureq::AgentBuilder::new().timeout(Duration::from_secs(120)).redirects(0).build()
+        .post(&format!("{base}/api/sessions/finish")).send_json(body).map_err(session_failed)?;
+    let f: Finished = r.into_json().map_err(not_understood)?;
+    if !f.accepted {
+        return Err(SessionErr::Later("the server did not take the session yet".into()));
+    }
+    Ok(f.bytes)
+}
+
+/// Deletes one of the account's sessions by its stable number (POST /api/sessions/delete).
+pub fn delete_session(server: &Server, username: &str, cred: Cred, n: i32) -> Result<(), String> {
+    let mut body = serde_json::json!({ "username": username, "n": n });
+    cred.put(&mut body);
+    agent().post(&format!("{}/api/sessions/delete", api_url(server)?)).send_json(body).map_err(|e| match e {
+        ureq::Error::Status(404, r) => match r.into_json::<Failure>().unwrap_or_default().error.as_str() {
+            "NoSuchSession" => explain("NoSuchSession"),
+            _ => "this server does not keep whole sessions yet".to_string(),
+        },
+        e => failed(e),
+    })?;
+    Ok(())
+}
+
+/// Jump into ArcheAge on one of the account's sessions (POST /api/sessions/watch), asked right before the game
+/// starts: the server starts it as the character enters the world. The answer is how many seconds the grant lasts.
+pub fn watch_session(server: &Server, username: &str, cred: Cred, n: i32) -> Result<u32, String> {
+    #[derive(Deserialize, Default)]
+    #[serde(default, rename_all = "camelCase")]
+    struct Watching {
+        expires_in: u32,
+    }
+    let mut body = serde_json::json!({ "username": username, "n": n });
+    cred.put(&mut body);
+    let r = agent().post(&format!("{}/api/sessions/watch", api_url(server)?)).send_json(body).map_err(|e| match e {
+        ureq::Error::Status(404, r) => match r.into_json::<Failure>().unwrap_or_default().error.as_str() {
+            "NoSuchSession" => explain("NoSuchSession"),
+            _ => "this server cannot start a session at the login yet".to_string(),
+        },
+        e => failed(e),
+    })?;
+    Ok(r.into_json::<Watching>().map(|w| w.expires_in).unwrap_or(0))
 }
 
 /// A DaruGear build as the launcher shows it before sending: the server fetches and maps it itself.
@@ -762,6 +982,115 @@ mod tests {
         assert!(sent.contains(r#""gear":"oqHS4M""#) && sent.contains(r#""username":"friend""#));
         let (s, h) = serve_once("404 Not Found", "");
         assert_eq!(transfer(&s, "a", Cred::Password("b"), &serde_json::json!({})).err(), Some("this server does not take transfers yet".into()));
+        h.join().unwrap();
+    }
+
+    const SHA: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    #[test]
+    fn a_session_start_carries_the_file_and_the_token_and_reads_the_parts() {
+        let (s, h) = serve_once("200 OK", r#"{"upload":"tok1","partBytes":8388608,"expiresIn":3600,"parts":[{"n":1,"url":"https://b.r2.example/sessions/x?part=1&sig=a","done":true},{"n":2,"url":"/api/sessions/part/tok1/2","done":false}]}"#);
+        let a = session_start(&s, "friend", Cred::Session("ffee"), SHA, 9_000_000, Some("tok0")).unwrap();
+        assert!(!a.already);
+        assert_eq!((a.upload.as_str(), a.part_bytes, a.expires_in, a.parts.len()), ("tok1", 8_388_608, 3600, 2));
+        assert_eq!(a.parts[1], SessionPart { n: 2, url: "/api/sessions/part/tok1/2".into(), done: false });
+        assert!(a.parts[0].done);
+        let sent = h.join().unwrap();
+        assert!(sent.starts_with("POST /api/sessions/start "));
+        assert!(sent.contains(r#""session":"ffee""#) && sent.contains(r#""username":"friend""#) && sent.contains(&format!(r#""sha256":"{SHA}""#)));
+        assert!(sent.contains(r#""size":9000000"#) && sent.contains(r#""upload":"tok0""#));
+        // already there; no token is sent when there is none
+        let (s, h) = serve_once("200 OK", r#"{"already":true}"#);
+        assert!(session_start(&s, "friend", Cred::Password("long enough"), SHA, 5, None).unwrap().already);
+        assert!(!h.join().unwrap().contains("upload"));
+        // the refusals, sorted
+        let (s, h) = serve_once("400 Bad Request", r#"{"error":"BadRecording","detail":"not an AASR file"}"#);
+        assert_eq!(session_start(&s, "f", Cred::Session("x"), SHA, 5, None).err(), Some(SessionErr::BadRecording("not an AASR file".into())));
+        h.join().unwrap();
+        let (s, h) = serve_once("503 Service Unavailable", r#"{"error":"NoSessionStorage"}"#);
+        assert_eq!(session_start(&s, "f", Cred::Session("x"), SHA, 5, None).err().unwrap().to_string(), "this server does not keep whole sessions yet");
+        h.join().unwrap();
+        let (s, h) = serve_once("404 Not Found", "");
+        assert_eq!(session_start(&s, "f", Cred::Session("x"), SHA, 5, None).err(), Some(SessionErr::Later("this server does not keep whole sessions yet".into())));
+        h.join().unwrap();
+        // an answer with no upload in it is not taken
+        let (s, h) = serve_once("200 OK", r#"{"parts":[]}"#);
+        assert!(matches!(session_start(&s, "f", Cred::Session("x"), SHA, 5, None), Err(SessionErr::Later(_))));
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn a_relative_part_address_is_joined_to_the_account_api_and_carries_no_credentials() {
+        let (s, h) = serve_once("200 OK", "");
+        session_put_part(&s, "/api/sessions/part/tok1/2", b"part bytes").unwrap();
+        let sent = h.join().unwrap();
+        assert!(sent.starts_with("PUT /api/sessions/part/tok1/2 "), "{sent}");
+        assert!(sent.to_ascii_lowercase().contains("content-type: application/octet-stream"));
+        assert!(sent.ends_with("part bytes") && !sent.contains("password") && !sent.contains("session\""));
+        let (s, h) = serve_once("403 Forbidden", "<Error/>");
+        assert!(matches!(session_put_part(&s, "/api/sessions/part/tok1/2", b"x"), Err(SessionErr::Later(_))));
+        h.join().unwrap();
+        let api = Server::parse("https://arena.example.com").unwrap();
+        assert_eq!(part_url(&api, "/api/sessions/part/t/1").unwrap(), "https://arena.example.com/api/sessions/part/t/1");
+        assert_eq!(part_url(&api, "https://acc.r2.cloudflarestorage.com/b/sessions/x.session?partNumber=1&X-Amz-Signature=ab").unwrap(), "https://acc.r2.cloudflarestorage.com/b/sessions/x.session?partNumber=1&X-Amz-Signature=ab");
+        for bad in ["//evil.example/x", "http://evil.example/x", "file:///C:/x", "", "/a b", "ftp://x/y", "https://user@evil.example/x"] {
+            assert!(part_url(&api, bad).is_err(), "{bad}");
+        }
+        assert!(part_url(&Server::parse("127.0.0.1").unwrap(), "/x").is_err());
+    }
+
+    #[test]
+    fn a_session_finish_is_read_and_its_refusals_sorted() {
+        let (s, h) = serve_once("200 OK", r#"{"accepted":true,"bytes":9000000}"#);
+        assert_eq!(session_finish(&s, "friend", Cred::Session("ffee"), "tok1").unwrap(), 9_000_000);
+        let sent = h.join().unwrap();
+        assert!(sent.starts_with("POST /api/sessions/finish ") && sent.contains(r#""upload":"tok1""#) && sent.contains(r#""session":"ffee""#));
+        let (s, h) = serve_once("409 Conflict", r#"{"error":"PartsMissing","missing":[2,3]}"#);
+        assert_eq!(session_finish(&s, "f", Cred::Session("x"), "t").err(), Some(SessionErr::PartsMissing(vec![2, 3])));
+        h.join().unwrap();
+        let (s, h) = serve_once("404 Not Found", r#"{"error":"NoSuchUpload"}"#);
+        assert_eq!(session_finish(&s, "f", Cred::Session("x"), "t").err(), Some(SessionErr::NoSuchUpload));
+        h.join().unwrap();
+        let (s, h) = serve_once("400 Bad Request", r#"{"error":"BadRecording","detail":"hash differs"}"#);
+        assert_eq!(session_finish(&s, "f", Cred::Session("x"), "t").err(), Some(SessionErr::BadRecording("hash differs".into())));
+        h.join().unwrap();
+        let (s, h) = serve_once("503 Service Unavailable", r#"{"error":"GameServerOffline"}"#);
+        assert!(session_finish(&s, "f", Cred::Session("x"), "t").err().unwrap().to_string().contains("game server"));
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn the_library_lists_sessions_and_an_older_server_still_parses() {
+        let (s, h) = serve_once("200 OK", r#"{"plan":"free","cap":3,"replays":[],"sessionCap":5,"sessionDays":30,"sessions":[{"n":7,"title":"Session","when":1764000000000,"durationMs":3723000,"bytes":61000000,"expiresAt":1766592000000,"overCap":false},{"n":6,"title":"Session","when":1763000000000,"durationMs":60000,"bytes":8000000,"expiresAt":1765592000000,"overCap":true}]}"#);
+        let l = list_replays(&s, "friend", Cred::Session("ffee")).unwrap();
+        assert_eq!((l.session_cap, l.session_days, l.sessions.len()), (5, 30, 2));
+        assert_eq!(l.sessions[0], Session { n: 7, title: "Session".into(), when: 1_764_000_000_000, duration_ms: 3_723_000, bytes: 61_000_000, expires_at: 1_766_592_000_000, over_cap: false });
+        assert!(l.sessions[1].over_cap);
+        h.join().unwrap();
+        let (s, h) = serve_once("200 OK", r#"{"plan":"free","cap":3,"replays":[]}"#);
+        let l = list_replays(&s, "friend", Cred::Session("ffee")).unwrap();
+        assert!(l.sessions.is_empty() && l.session_cap == 0);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn a_session_delete_and_watch_name_the_stable_number() {
+        let (s, h) = serve_once("200 OK", r#"{"deleted":7}"#);
+        delete_session(&s, "friend", Cred::Session("ffee"), 7).unwrap();
+        let sent = h.join().unwrap();
+        assert!(sent.starts_with("POST /api/sessions/delete ") && sent.contains(r#""n":7"#) && sent.contains(r#""session":"ffee""#));
+        let (s, h) = serve_once("404 Not Found", r#"{"error":"NoSuchSession"}"#);
+        assert_eq!(delete_session(&s, "f", Cred::Session("x"), 9).err(), Some("that session is not on the server any more".into()));
+        h.join().unwrap();
+        let (s, h) = serve_once("200 OK", r#"{"watching":7,"expiresIn":600}"#);
+        assert_eq!(watch_session(&s, "friend", Cred::Password("long enough"), 7).unwrap(), 600);
+        let sent = h.join().unwrap();
+        assert!(sent.starts_with("POST /api/sessions/watch ") && sent.contains(r#""n":7"#) && sent.contains(r#""password":"long enough""#));
+        let (s, h) = serve_once("404 Not Found", r#"{"error":"NoSuchSession"}"#);
+        assert_eq!(watch_session(&s, "f", Cred::Session("x"), 9).err(), Some("that session is not on the server any more".into()));
+        h.join().unwrap();
+        let (s, h) = serve_once("404 Not Found", "");
+        assert!(watch_session(&s, "f", Cred::Session("x"), 9).err().unwrap().contains("cannot start a session"));
         h.join().unwrap();
     }
 

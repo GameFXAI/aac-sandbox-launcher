@@ -152,6 +152,8 @@ impl App {
             let (tx, paths, remember) = (self.tx.clone(), self.paths.clone(), self.remember && self.saved.is_none());
             // Jump into ArcheAge: the recording, for the server to start at the login
             let watch = self.lib.pending.as_ref().filter(|(_, at)| at.elapsed() < WATCH_FOR).map(|(n, _)| *n);
+            // or a whole session, which the server always starts at the login (no file for the game)
+            let session = self.lib.session_pending.as_ref().filter(|(_, at)| at.elapsed() < WATCH_FOR).map(|(n, _)| *n);
             self.lib.at_login = None;
             std::thread::spawn(move || {
                 // the server's addons first: a ticket is only good for two minutes
@@ -187,6 +189,18 @@ impl App {
                         }
                         Err(e) => {
                             let _ = tx.send(Event::Line(format!("replay {n}: the server will not start it at the login ({e}); the game's replay player opens it")));
+                        }
+                    }
+                }
+                // a whole session has no other way in: when the server will not start it, the game does not start
+                if let (Ok(_), Some(n)) = (&ticket, session) {
+                    match net::watch_session(&server, &username, secret.cred(), n) {
+                        Ok(_) => {
+                            let _ = tx.send(Event::Line(format!("session {n}: the server starts it as the character enters the world")));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Event::SessionRefused(n, e));
+                            return;
                         }
                     }
                 }
@@ -276,6 +290,12 @@ impl App {
         // went in (they replace its folder); a plain Play leaves none from before
         let watch = self.lib.take_pending();
         self.lib.launched = watch;
+        // a whole session: the server agreed to start it at the world entry (start_play asked it)
+        let session = self.lib.take_pending_session();
+        self.lib.session_launched = session;
+        if let Some(n) = session {
+            self.say(format!("the game goes straight into session {n} as it enters the world"));
+        }
         // the server starts it as the character enters the world: nothing for the replay player, or it would start twice
         let by_server = watch.is_some() && std::mem::take(&mut self.lib.at_login) == watch;
         match crate::library::set_pending_watch(&self.paths, if by_server { None } else { watch }) {
@@ -290,7 +310,7 @@ impl App {
         }
         // a Jump into ArcheAge also presses Start Game by itself (the art pack's character-select script), so the
         // game goes from the launcher into the fight without a click
-        let l = Launch { username, token, login_ip: address.clone(), game_ip: address, lang: self.cfg.lang.clone(), login_port: self.cfg.login_port, quick, jump_in: watch.is_some() };
+        let l = Launch { username, token, login_ip: address.clone(), game_ip: address, lang: self.cfg.lang.clone(), login_port: self.cfg.login_port, quick, jump_in: watch.is_some() || session.is_some() };
         match play(&self.paths, aac.as_ref(), self.cfg.mode, &l) {
             Ok(c) => {
                 self.say(format!("client started (pid {})", c.id()));
@@ -302,6 +322,10 @@ impl App {
                 if let Some(n) = watch {
                     self.lib.failed = Some((n, e.clone()));
                     self.lib.launched = None;
+                }
+                if let Some(n) = session {
+                    self.lib.session_failed = Some((n, e.clone()));
+                    self.lib.session_launched = None;
                 }
                 self.warn(e)
             }
@@ -359,24 +383,43 @@ impl App {
         });
     }
 
-    /// Reads the recorder's status every two seconds, and sends new fights when there is a sign-in.
+    /// Reads the recorder's status every two seconds, and sends new fights and whole sessions when there is a sign-in.
     pub(in crate::gui) fn poll_recorder(&mut self, ctx: &egui::Context) {
         if self.rec_read.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
             self.rec = recorder::readiness(&self.paths);
+            // sessions count per account: one sent to another account on this PC still waits for this one
+            if let (true, Some((user, _))) = (self.rec.set_up, self.secret()) {
+                (self.rec.sessions_sent, self.rec.sessions_waiting) = crate::sessions::counts(&self.paths, Some(&user));
+            }
             self.rec_read = Some(std::time::Instant::now());
         }
         if self.rec.set_up || self.rec_busy.is_some() {
             ctx.request_repaint_after(Duration::from_secs(2));
         }
         let due = self.rec_sent_at.is_none_or(|t| t.elapsed() > Duration::from_secs(60));
-        if self.rec.waiting > 0 && !self.rec_sending && due && matches!(Server::parse(&self.cfg.login_ip), Ok(Server::Api { .. })) {
+        // a server that keeps no sessions is not asked again every minute (until the launcher starts again)
+        let sessions = self.rec.sessions_waiting > 0 && !self.sessions_off;
+        if (self.rec.waiting > 0 || sessions) && !self.rec_sending && due && matches!(Server::parse(&self.cfg.login_ip), Ok(Server::Api { .. })) {
             if let Some((user, secret)) = self.secret() {
                 self.rec_sending = true;
                 self.rec_sent_at = Some(std::time::Instant::now());
                 let (paths, tx, server) = (self.paths.clone(), self.tx.clone(), Server::parse(&self.cfg.login_ip));
                 std::thread::spawn(move || {
-                    let r = server.and_then(|s| recorder::send(&paths, &s, &user, secret.cred()));
-                    let _ = tx.send(Event::RecSent(r));
+                    let server = match server {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = tx.send(Event::RecSent(Err(e)));
+                            let _ = tx.send(Event::RecSessions(Ok(0)));
+                            return;
+                        }
+                    };
+                    let _ = tx.send(Event::RecSent(recorder::send(&paths, &server, &user, secret.cred())));
+                    // then the whole sessions, part by part: RecSessions always comes last (it ends the send)
+                    let say = |l: String| {
+                        let _ = tx.send(Event::Line(format!("recorder: {l}")));
+                    };
+                    let r = if sessions { crate::sessions::send(&paths, &server, &user, secret.cred(), &say) } else { Ok(0) };
+                    let _ = tx.send(Event::RecSessions(r));
                 });
             }
         }

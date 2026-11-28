@@ -195,6 +195,13 @@ fn local_offset(unix: i64) -> i64 {
     (l as i64 - ticks as i64) / 10_000_000
 }
 
+/// "21:14" for a moment (Unix ms), in the PC's own time.
+pub fn clock(unix_ms: i64) -> String {
+    let t = unix_ms.div_euclid(1000);
+    let s = (t + local_offset(t)).rem_euclid(86400);
+    format!("{:02}:{:02}", s / 3600, s % 3600 / 60)
+}
+
 /// "Today", "Yesterday", "21 Nov" or "21 Nov 2025" for a recording's start (Unix ms), in the PC's own time.
 pub fn day(unix_ms: i64, now: i64) -> String {
     if unix_ms <= 0 {

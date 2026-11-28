@@ -58,12 +58,55 @@ pub struct Lib {
     pub list: bool,
     /// open Share clip on the first capture once the list comes (AAEMU_SANDBOX_TAB=share, for screenshots)
     pub share_on_load: bool,
+    /// whole sessions: the one Jump into ArcheAge asked for, until the game starts (the server starts it at the
+    /// world entry; nothing is left for the game)
+    pub session_pending: Option<(i32, Instant)>,
+    /// the session the game was started for
+    pub session_launched: Option<i32>,
+    /// a session's Jump into ArcheAge that did not get the game started: which, and why
+    pub session_failed: Option<(i32, String)>,
+    /// asking "Delete this session?"
+    pub session_confirm: Option<i32>,
+    /// the session delete on its way to the server
+    pub session_deleting: Option<i32>,
 }
 
 impl Lib {
     /// The recording to leave for the game, taken once (a watch older than `WATCH_FOR` is dropped).
     pub fn take_pending(&mut self) -> Option<i32> {
         self.pending.take().filter(|(_, at)| at.elapsed() < WATCH_FOR).map(|(n, _)| n)
+    }
+
+    /// The session the game was started for, taken once (like `take_pending`).
+    pub fn take_pending_session(&mut self) -> Option<i32> {
+        self.session_pending.take().filter(|(_, at)| at.elapsed() < WATCH_FOR).map(|(n, _)| n)
+    }
+}
+
+/// "1h 02m  ·  58 MB  ·  23 days left": a session's length, size and how long the server keeps it.
+fn session_facts(s: &net::Session, now: i64) -> String {
+    let mut v = vec![];
+    if s.duration_ms > 0 {
+        v.push(length_words((s.duration_ms / 1000) as u32));
+    }
+    v.push(format!("{} MB", (s.bytes as f64 / 1_048_576.0).round().max(1.0) as u64));
+    if s.expires_at > 0 {
+        v.push(match library::days_left(s.expires_at / 1000, now) {
+            0 => "goes today".to_string(),
+            1 => "1 day left".to_string(),
+            d => format!("{d} days left"),
+        });
+    }
+    v.join("  ·  ")
+}
+
+/// "3 of 5 kept · each kept 30 days": the plan's sessions, as the server says them.
+fn sessions_kept(l: &Library) -> String {
+    let n = l.sessions.len();
+    match (l.session_cap, l.session_days) {
+        (0, _) => format!("{n} kept"),
+        (c, 0) => format!("{n} of {c} kept"),
+        (c, d) => format!("{n} of {c} kept  ·  each kept {d} days"),
     }
 }
 
@@ -238,6 +281,7 @@ impl App {
         }
         self.lib.failed = None;
         self.lib.launched = None;
+        self.lib.session_pending = None;
         self.lib.pending = Some((n, Instant::now()));
         self.lib.note = None;
         self.press_play();
@@ -245,6 +289,57 @@ impl App {
             // Play could not even start (no game folder, AA Classic open): nothing waits for the game
             self.lib.pending = None;
             self.lib.failed = Some((n, h));
+        }
+    }
+
+    /// Jump into ArcheAge on a whole session: the game starts as with Play, and the server (asked right after the
+    /// sign-in) starts the session as the character enters the world.
+    pub(in crate::gui) fn watch_session(&mut self, n: i32) {
+        if self.child.is_some() {
+            return self.lib.note = Some(Err("ArcheAge is already running: close it first to jump into a session.".into()));
+        }
+        self.lib.pending = None;
+        self.lib.session_failed = None;
+        self.lib.session_launched = None;
+        self.lib.session_pending = Some((n, Instant::now()));
+        self.lib.note = None;
+        self.press_play();
+        if let Some(h) = self.hint.clone() {
+            self.lib.session_pending = None;
+            self.lib.session_failed = Some((n, h));
+        }
+    }
+
+    pub(in crate::gui) fn delete_session(&mut self, n: i32) {
+        self.lib.session_confirm = None;
+        let Ok(server @ Server::Api { .. }) = Server::parse(&self.cfg.login_ip) else { return };
+        let Some((user, secret)) = self.secret() else {
+            return self.lib.note = Some(Err("Sign in first.".into()));
+        };
+        self.lib.session_deleting = Some(n);
+        self.lib.note = None;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Event::SessionDeleted(n, net::delete_session(&server, &user, secret.cred(), n)));
+        });
+    }
+
+    pub(in crate::gui) fn session_deleted(&mut self, n: i32, r: Result<(), String>) {
+        self.lib.session_deleting = None;
+        match r {
+            Ok(()) => {
+                if let Some(l) = &mut self.lib.data {
+                    l.sessions.retain(|s| s.n != n);
+                }
+                self.lib.note = Some(Ok("Session deleted.".into()));
+                self.fetch_library();
+            }
+            Err(e) => {
+                if e.contains("not on the server") {
+                    self.fetch_library();
+                }
+                self.lib.note = Some(Err(e));
+            }
         }
     }
 
@@ -358,7 +453,8 @@ impl App {
             });
             return;
         };
-        if data.replays.is_empty() {
+        let has_sessions = !data.sessions.is_empty();
+        if data.replays.is_empty() && !has_sessions {
             if self.rec.set_up {
                 return empty_state(ui, empty, Icon::Film, "No captures yet", "Your fights appear here by themselves while you play AA Classic with recording on.");
             }
@@ -366,7 +462,7 @@ impl App {
             return self.empty_button(ui, empty, "Set up recording", Action::RecOn, act);
         }
         let list = shown(&data, &self.lib.query, self.lib.visibility, self.lib.sort);
-        if list.is_empty() {
+        if list.is_empty() && !has_sessions {
             let why = if self.lib.visibility == 2 { "None of your captures is shared yet." } else { "Try other words, or clear the search." };
             return empty_state(ui, empty, Icon::Search, "No captures match", why);
         }
@@ -379,7 +475,14 @@ impl App {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 // room for the picked card's glow
                 ui.add_space(6.0);
-                if self.lib.list {
+                if list.is_empty() {
+                    // only sessions to show: say why there are no fights above them
+                    let why = if data.replays.is_empty() { "No fights yet: they appear here by themselves while you play with recording on." } else { "No fights match: try other words, or clear the search." };
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(why).font(text_font(13.5)).color(MUTED));
+                    });
+                } else if self.lib.list {
                     ui.spacing_mut().item_spacing.y = 8.0;
                     let w = ui.available_width() - 8.0;
                     for r in &list {
@@ -403,6 +506,10 @@ impl App {
                             }
                         });
                     }
+                }
+                if has_sessions {
+                    ui.add_space(18.0);
+                    self.sessions_section(ui, &data, playing, act);
                 }
                 ui.add_space(16.0);
             });
@@ -514,6 +621,98 @@ impl App {
         if resp.double_clicked() && !playing {
             *act = Some(Action::WatchReplay(r.n));
         }
+    }
+
+    /// Whole sessions, under the fights: a heading with what the plan keeps, then one row each, newest first.
+    fn sessions_section(&mut self, ui: &mut egui::Ui, data: &Library, playing: bool, act: &mut Option<Action>) {
+        let w = ui.available_width() - 8.0;
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            let (hr, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+            let p = ui.painter();
+            let t = p.text(hr.left_center(), Align2::LEFT_CENTER, "Whole sessions", title_font(21.0), INK);
+            p.text(pos2(t.right() + 14.0, t.center().y + 2.0), Align2::LEFT_CENTER, sessions_kept(data), text_font(14.0), MUTED);
+        });
+        ui.add_space(2.0);
+        ui.spacing_mut().item_spacing.y = 8.0;
+        for s in &data.sessions {
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                self.session_row(ui, w, s, playing, act);
+            });
+        }
+    }
+
+    /// One session: a tile, its day and time, its length, size and days left (or why it did not open), then Jump into
+    /// ArcheAge and Delete (asked on the spot), or where a jump stands.
+    fn session_row(&mut self, ui: &mut egui::Ui, width: f32, s: &net::Session, playing: bool, act: &mut Option<Action>) {
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, 76.0), Sense::hover());
+        let p = ui.painter().clone();
+        let now = library::now_unix();
+        let failed = self.lib.session_failed.as_ref().filter(|(f, _)| *f == s.n).map(|(_, why)| why.clone());
+        let opening = self.lib.session_pending.as_ref().is_some_and(|(q, _)| *q == s.n);
+        let running = playing && self.lib.session_launched == Some(s.n);
+        p.rect_filled(rect, 10.0, if resp.hovered() { Color32::from_rgb(22, 22, 26) } else { PANEL });
+        p.rect_stroke(rect, 10.0, Stroke::new(1.0, if running { rgba(59, 208, 127, 110) } else { LINE }), egui::StrokeKind::Inside);
+        let tile = Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(107.0, 60.0));
+        p.rect_filled(tile, 7.0, gold_a(if s.over_cap { 6 } else { 16 }));
+        p.rect_stroke(tile, 7.0, Stroke::new(1.0, gold_a(if s.over_cap { 30 } else { 70 })), egui::StrokeKind::Inside);
+        icon(&p, tile.center(), 24.0, if s.over_cap { Icon::Lock } else { Icon::Film }, if s.over_cap { AMBER } else { GOLD });
+
+        let bw = 300.0_f32.min(width * 0.5);
+        let buttons = Rect::from_min_max(pos2(rect.right() - 14.0 - bw, rect.top()), pos2(rect.right() - 14.0, rect.bottom()));
+        let x = tile.right() + 16.0;
+        let tw = (buttons.left() - 12.0 - x).max(40.0);
+        let title = format!("{}  ·  {}", library::day(s.when, now), library::clock(s.when));
+        let fit = crate::gui::status_bar::fit;
+        p.text(pos2(x, rect.top() + 16.0), Align2::LEFT_TOP, fit(&p, &title, tw, bold_font(15.0)), bold_font(15.0), if s.over_cap { MUTED } else { INK });
+        let (line, colour) = match &failed {
+            Some(why) => (why.clone(), RED),
+            None if s.over_cap => ("Past your plan's limit: it goes with your next session".to_string(), AMBER),
+            None => (session_facts(s, now), MUTED),
+        };
+        p.text(pos2(x, rect.top() + 40.0), Align2::LEFT_TOP, fit(&p, &line, tw, text_font(13.0)), text_font(13.0), colour);
+
+        let n = s.n;
+        ui.scope_builder(UiBuilder::new().max_rect(buttons).layout(Layout::right_to_left(Align::Center)), |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if self.lib.session_deleting == Some(n) {
+                ui.label(RichText::new("Deleting…").font(text_font(13.5)).color(MUTED));
+                ui.add(egui::Spinner::new().size(16.0).color(RED));
+            } else if self.lib.session_confirm == Some(n) {
+                if outline_button(ui, "Keep", None, false, 70.0, 34.0, false).clicked() {
+                    self.lib.session_confirm = None;
+                }
+                if outline_button(ui, "Delete", Some(Icon::Trash), false, 100.0, 34.0, true).on_hover_text("It's removed from the server. This can't be undone.").clicked() {
+                    *act = Some(Action::DeleteSession(n));
+                }
+                ui.label(RichText::new("Delete this session?").font(medium_font(13.5)).color(INK));
+            } else if opening {
+                ui.label(RichText::new("Opening ArcheAge…").font(medium_font(13.5)).color(INK));
+                ui.add(egui::Spinner::new().size(16.0).color(GOLD));
+            } else if running {
+                ui.label(RichText::new("ArcheAge is running").font(medium_font(13.5)).color(INK));
+                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 5.0, GREEN);
+            } else {
+                if link_button(ui, Icon::Trash, "Delete", true).on_hover_text("Delete this session from the server").clicked() {
+                    self.lib.session_confirm = Some(n);
+                    self.lib.note = None;
+                }
+                let can = !playing && !s.over_cap && !self.asking && !self.busy;
+                let label = if failed.is_some() { "Retry launch" } else { "Jump into ArcheAge" };
+                let tip = if playing {
+                    "ArcheAge is running: close it first to jump into a session"
+                } else if s.over_cap {
+                    "Past your plan's limit: this session can't be opened"
+                } else {
+                    "Starts ArcheAge and plays this session from the moment you enter the world"
+                };
+                if outline_button(ui, label, None, true, 0.0, 36.0, false).on_hover_text(tip).clicked() && can {
+                    *act = Some(Action::WatchSession(n));
+                }
+            }
+        });
     }
 
     /// The inspector: the picked capture with Jump into ArcheAge and its launch state, Delete, its sharing, the plan.

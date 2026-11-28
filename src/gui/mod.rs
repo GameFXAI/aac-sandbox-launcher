@@ -172,6 +172,10 @@ enum Action {
     DeleteReplay(i32),
     /// My captures: start the game and open this recording in its replay player
     WatchReplay(i32),
+    /// My captures: start the game and have the server start this whole session at the world entry
+    WatchSession(i32),
+    /// My captures: delete this whole session (its stable number), after "Delete this session?"
+    DeleteSession(i32),
     /// the server's upgrade page (the only thing a real checkout will change is where it points)
     Upgrade,
     /// Share clip: My captures with the dialog open for this capture (none: just My captures)
@@ -253,6 +257,8 @@ struct App {
     /// the last setup or send outcome: Ok(what to say) or Err(what went wrong)
     rec_note: Option<Result<String, String>>,
     rec_sending: bool,
+    /// the server keeps no whole sessions: not asked again until the launcher starts again
+    sessions_off: bool,
     rec_sent_at: Option<std::time::Instant>,
     /// My captures (screens/library.rs)
     lib: Lib,
@@ -337,6 +343,7 @@ impl App {
             rec_busy: None,
             rec_note: None,
             rec_sending: false,
+            sessions_off: false,
             rec_sent_at: None,
             lib: Lib { share_on_load: std::env::var("AAEMU_SANDBOX_TAB").as_deref() == Ok("share"), ..Default::default() },
             hub: Hub::default(),
@@ -584,6 +591,8 @@ impl App {
             }
             Action::DeleteReplay(n) => self.delete_replay(n),
             Action::WatchReplay(n) => self.watch_replay(n),
+            Action::WatchSession(n) => self.watch_session(n),
+            Action::DeleteSession(n) => self.delete_session(n),
             Action::Upgrade => {
                 let url = self.lib.data.as_ref().map(|l| l.upgrade_url.clone()).unwrap_or_default();
                 if let Err(e) = screens::library::open_upgrade(&url) {

@@ -41,6 +41,12 @@ pub enum Event {
     RecAdmin(Result<String, String>),
     /// fights sent to the account's replays
     RecSent(Result<usize, String>),
+    /// whole sessions sent to the account's library (after RecSent: it ends the send)
+    RecSessions(Result<usize, String>),
+    /// a Library session delete: its number, and what the server said
+    SessionDeleted(i32, Result<(), String>),
+    /// Jump into ArcheAge on a session: the server will not start it, so the game does not start (sent in place of Ticket)
+    SessionRefused(i32, String),
     /// the Library's list from the server
     Library(Result<net::Library, String>),
     /// a Library delete: the recording's number, and what the server said
@@ -100,6 +106,9 @@ impl App {
                             // a Jump into ArcheAge waits for no game now
                             if let Some((n, _)) = self.lib.pending.take() {
                                 self.lib.failed = Some((n, format!("Sign-in failed: {e}")));
+                            }
+                            if let Some((n, _)) = self.lib.session_pending.take() {
+                                self.lib.session_failed = Some((n, format!("Sign-in failed: {e}")));
                             }
                             if e == net::explain("BadSession") {
                                 // the remembered sign-in ran out or was ended: the password once more
@@ -218,8 +227,40 @@ impl App {
                 Event::QuickLogin(q) => self.quick = q,
                 Event::Shares(e) => self.shares_came(e),
                 Event::Picture(key, img) => self.thumbs.arrived(ctx, key, img),
-                Event::RecSent(r) => {
+                Event::SessionDeleted(n, r) => self.session_deleted(n, r),
+                Event::SessionRefused(n, e) => {
+                    self.asking = false;
+                    // the straight-in code of this start is not used now
+                    self.quick = None;
+                    self.lib.session_pending = None;
+                    self.lib.session_failed = Some((n, format!("The server will not open this session: {e}")));
+                    self.warn(format!("session {n}: {e}"));
+                }
+                Event::RecSessions(r) => {
                     self.rec_sending = false;
+                    self.rec_read = None;
+                    match r {
+                        Ok(0) => {}
+                        Ok(n) => {
+                            self.lib.fresh = false;
+                            if self.page == Page::Captures {
+                                self.fetch_library();
+                            }
+                            let l = format!("{n} whole session{} sent to your library.", if n == 1 { "" } else { "s" });
+                            self.say(format!("recorder: {l}"));
+                            self.rec_note = Some(Ok(l));
+                        }
+                        Err(e) => {
+                            self.say(format!("recorder: sending whole sessions: {e}"));
+                            if e == net::explain("NoSessionStorage") {
+                                self.sessions_off = true;
+                            } else {
+                                self.rec_note = Some(Err(format!("Your sessions could not be sent yet: {e}. They go on from where they stopped in a minute.")));
+                            }
+                        }
+                    }
+                }
+                Event::RecSent(r) => {
                     self.rec_read = None;
                     match r {
                         Ok(0) => {}

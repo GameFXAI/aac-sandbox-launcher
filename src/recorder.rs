@@ -466,6 +466,9 @@ pub struct Readiness {
     pub status: Status,
     pub sent: usize,
     pub waiting: usize,
+    /// whole play sessions (sessions.rs): sent, and waiting to be sent
+    pub sessions_sent: usize,
+    pub sessions_waiting: usize,
     /// the one admin prompt (admin.rs)
     pub admin: crate::admin::State,
 }
@@ -473,8 +476,9 @@ pub struct Readiness {
 pub fn readiness(paths: &Paths) -> Readiness {
     let set_up = installed(paths).is_some();
     let (sent, waiting) = if set_up { sent_and_waiting(paths) } else { (0, 0) };
+    let (sessions_sent, sessions_waiting) = if set_up { crate::sessions::counts(paths, None) } else { (0, 0) };
     let admin = if set_up { crate::admin::state(paths) } else { crate::admin::State::NotSetUp };
-    Readiness { set_up, at_sign_in: set_up && run_entry(paths).is_some(), status: if set_up { status(paths) } else { Status::off() }, sent, waiting, admin }
+    Readiness { set_up, at_sign_in: set_up && run_entry(paths).is_some(), status: if set_up { status(paths) } else { Status::off() }, sent, waiting, sessions_sent, sessions_waiting, admin }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -648,6 +652,13 @@ pub fn summary(r: &Readiness) -> Vec<String> {
         (s, 0) => v.push(format!("{s} fight{} sent to your replays.", if s == 1 { "" } else { "s" })),
         (s, w) => v.push(format!("{s} sent, {w} waiting to be sent (they go when you are signed in).")),
     }
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    match (r.sessions_sent, r.sessions_waiting) {
+        (0, 0) => {}
+        (s, 0) => v.push(format!("{s} whole session{} sent to your library.", plural(s))),
+        (0, w) => v.push(format!("{w} whole session{} waiting to be sent (they go when you are signed in).", plural(w))),
+        (s, w) => v.push(format!("Whole sessions: {s} sent, {w} waiting to be sent.")),
+    }
     v
 }
 
@@ -785,6 +796,18 @@ mod tests {
         assert_eq!(*got.borrow(), (2..12).collect::<Vec<u8>>());
         assert_eq!(send_new(&paths, "tester", &|_| panic!("nothing new")).unwrap(), 0);
         assert_eq!(sent_and_waiting(&paths), (10, 0)); // the two oldest are never sent
+    }
+
+    #[test]
+    fn the_card_counts_whole_sessions_apart_from_fights() {
+        let r = Readiness { set_up: true, status: Status { state: "recording".into(), line: "Recording.".into(), ..Default::default() }, sent: 3, sessions_sent: 2, sessions_waiting: 1, ..Default::default() };
+        let v = summary(&r);
+        assert!(v.contains(&"3 fights sent to your replays.".to_string()), "{v:?}");
+        assert!(v.contains(&"Whole sessions: 2 sent, 1 waiting to be sent.".to_string()), "{v:?}");
+        let v = summary(&Readiness { sessions_sent: 1, ..r });
+        assert!(v.iter().any(|l| l.starts_with("Whole sessions: 1 sent")));
+        let v = summary(&Readiness { set_up: true, sessions_sent: 1, ..Default::default() });
+        assert!(v.contains(&"1 whole session sent to your library.".to_string()), "{v:?}");
     }
 
     /// A JPEG of w x h with some detail (so it does not shrink to nothing), at this quality.
