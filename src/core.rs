@@ -151,6 +151,10 @@ pub struct Config {
     pub manifest_url: String,
     /// The first start's "bring your AA Classic settings" offer was answered (it is made once).
     pub transfer_offered: bool,
+    /// The first-run setup (AA Classic's folder, what to bring over) was finished (firstrun.rs).
+    pub setup_done: bool,
+    /// The side chosen last after signing in, opened at the next start (firstrun.rs); None: the chooser comes up.
+    pub side: Option<crate::firstrun::Side>,
 }
 
 impl Config {
@@ -185,6 +189,8 @@ impl Default for Config {
             login_port: 0,
             manifest_url: String::new(),
             transfer_offered: false,
+            setup_done: false,
+            side: None,
         }
     }
 }

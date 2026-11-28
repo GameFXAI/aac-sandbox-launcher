@@ -16,6 +16,35 @@ pub struct Pictures {
     pub harbor: TextureHandle,
     pub wall: TextureHandle,
     pub crest: TextureHandle,
+    /// the mode chooser's two pictures (tools/make_mode_art.py), each in colour and in greyscale
+    pub pts: Pair,
+    pub replay: Pair,
+}
+
+/// A picture in colour and the same in greyscale: the chooser shows the grey one and brings the colour one in.
+pub struct Pair {
+    pub colour: TextureHandle,
+    pub grey: TextureHandle,
+}
+
+/// The greyscale of an RGB picture (Rec. 709 luma), the same size.
+pub fn greyscale(img: &image::RgbImage) -> image::RgbImage {
+    let mut out = img.clone();
+    for p in out.pixels_mut() {
+        let [r, g, b] = p.0;
+        let y = (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32).round().clamp(0.0, 255.0) as u8;
+        p.0 = [y, y, y];
+    }
+    out
+}
+
+fn load_pair(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Pair {
+    let img = match image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg) {
+        Ok(i) => i.to_rgb8(),
+        Err(_) => image::RgbImage::from_pixel(4, 4, image::Rgb([20, 20, 24])),
+    };
+    let tex = |n: String, i: &image::RgbImage| ctx.load_texture(n, ColorImage::from_rgb([i.width() as usize, i.height() as usize], i.as_raw()), TextureOptions::LINEAR);
+    Pair { grey: tex(format!("{name}-grey"), &greyscale(&img)), colour: tex(name.to_string(), &img) }
 }
 
 fn load(ctx: &egui::Context, name: &str, bytes: &[u8]) -> TextureHandle {
@@ -47,6 +76,8 @@ impl Pictures {
             harbor: pic!(ctx, "moment_harbor"),
             wall: pic!(ctx, "moment_wall"),
             crest: pic!(ctx, "crest"),
+            pts: load_pair(ctx, "mode_pts", include_bytes!("../../assets/art/mode_pts.jpg")),
+            replay: load_pair(ctx, "mode_replay", include_bytes!("../../assets/art/mode_replay.jpg")),
         }
     }
 
@@ -178,9 +209,25 @@ mod tests {
             ("moment_harbor", &include_bytes!("../../assets/art/moment_harbor.jpg")[..]),
             ("moment_wall", &include_bytes!("../../assets/art/moment_wall.jpg")[..]),
             ("crest", &include_bytes!("../../assets/art/crest.jpg")[..]),
+            ("mode_pts", &include_bytes!("../../assets/art/mode_pts.jpg")[..]),
+            ("mode_replay", &include_bytes!("../../assets/art/mode_replay.jpg")[..]),
         ] {
             let i = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(i.width() >= 80 && i.height() >= 80, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_chooser_pictures_are_big_and_their_grey_has_no_colour() {
+        for bytes in [&include_bytes!("../../assets/art/mode_pts.jpg")[..], &include_bytes!("../../assets/art/mode_replay.jpg")[..]] {
+            let i = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).unwrap().to_rgb8();
+            // half of the window at 1.5x scale, without stretching
+            assert!(i.width() >= 900 && i.height() >= 1000);
+            let g = super::greyscale(&i);
+            assert_eq!(g.dimensions(), i.dimensions());
+            assert!(g.pixels().all(|p| p.0[0] == p.0[1] && p.0[1] == p.0[2]));
+            // and the colour one has colour in it (an ember or a teal picture)
+            assert!(i.pixels().any(|p| p.0[0].abs_diff(p.0[2]) > 60));
         }
     }
 }

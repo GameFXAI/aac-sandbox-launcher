@@ -3,7 +3,8 @@
 
 use super::theme::*;
 use super::widgets::{EDGE, close_popover, menu_item, popover, rail_item, record_button, top_tab, win_button};
-use super::{Action, App, Page, RAIL_W, Section};
+use super::{Action, App, Page, RAIL_W, Screen, Section};
+use crate::firstrun::Side;
 use eframe::egui::{self, Align2, Color32, CursorIcon, Painter, Rect, ResizeDirection, Sense, Shape, Stroke, ViewportCommand, pos2, vec2};
 
 /// The logo: three peaks in warm white with an amber spark (drawn, no picture file).
@@ -54,7 +55,7 @@ pub fn resize_edges(ui: &mut egui::Ui, full: Rect) {
 }
 
 impl App {
-    pub(in crate::gui) fn title_bar(&mut self, ui: &mut egui::Ui, rect: Rect, shell: bool, act: &mut Option<Action>) {
+    pub(in crate::gui) fn title_bar(&mut self, ui: &mut egui::Ui, rect: Rect, screen: Screen, act: &mut Option<Action>) {
         let p = ui.painter().clone();
         p.rect_filled(rect, 0.0, Color32::from_rgb(9, 9, 11));
         p.line_segment([pos2(rect.left(), rect.bottom() - 0.5), pos2(rect.right(), rect.bottom() - 0.5)], Stroke::new(1.0, LINE));
@@ -69,8 +70,8 @@ impl App {
         logo(&p, pos2(rect.left() + 34.0, rect.center().y), 26.0);
         p.text(pos2(rect.left() + 60.0, rect.center().y), Align2::LEFT_CENTER, "AA Replay", bold_font(16.5), INK);
 
-        // the sections, lined up with the page column
-        if shell && self.signed_in() {
+        // the sections, lined up with the page column: the Replay side's
+        if screen == Screen::Shell && self.signed_in() && self.cfg.side == Some(Side::Replay) {
             let tabs = Rect::from_min_max(pos2(rect.left() + RAIL_W + 4.0, rect.top()), pos2(rect.right() - 320.0, rect.bottom()));
             let mut ui_tabs = ui.new_child(egui::UiBuilder::new().max_rect(tabs).layout(egui::Layout::left_to_right(egui::Align::Center)));
             ui_tabs.spacing_mut().item_spacing.x = 4.0;
@@ -96,6 +97,13 @@ impl App {
         }
         ui_r.add_space(14.0);
         self.account_button(&mut ui_r, act);
+        // PTS | Replay: switch sides from either one
+        if self.signed_in() && screen != Screen::Chooser {
+            if let Some(side) = self.cfg.side {
+                ui_r.add_space(12.0);
+                side_switch(&mut ui_r, side, screen, act);
+            }
+        }
         if let Some(r) = self.update.clone() {
             ui_r.add_space(10.0);
             let g = ui_r.painter().layout_no_wrap(format!("Update to {}", r.version), medium_font(12.5), GOLD_HI);
@@ -147,6 +155,10 @@ impl App {
                 hp.text(pos2(head.left() + 48.0, head.top() + 30.0), Align2::LEFT_TOP, line, text_font(12.5), MUTED);
                 rule(hp, head.left() + 6.0, head.right() - 6.0, head.bottom() - 1.0);
                 ui.add_space(4.0);
+            }
+            if signed && menu_item(ui, Some(Icon::Layers), "Choose PTS or Replay", false, false).clicked() {
+                *act = Some(Action::ShowChooser);
+                close_popover(ui, id);
             }
             if menu_item(ui, Some(Icon::Gear), "Settings", self.page == Page::Settings, false).clicked() {
                 go = Some(Page::Settings);
@@ -203,6 +215,37 @@ impl App {
             let top = rect.bottom() - self.friends_height() - 8.0;
             rule(&p, inner.left() + 4.0, inner.right() - 4.0, top);
             self.friends_block(ui, Rect::from_min_max(pos2(inner.left(), top), pos2(inner.right(), rect.bottom())));
+        }
+    }
+}
+
+/// The title bar's two-way switch between the sides. The lit one is the side on show; a click on either opens it (from
+/// the account's pages too) and keeps it for the next start.
+fn side_switch(ui: &mut egui::Ui, side: Side, screen: Screen, act: &mut Option<Action>) {
+    let seg = [Side::Pts, Side::Replay];
+    let font = medium_font(13.0);
+    let widths: Vec<f32> = seg.iter().map(|s| ui.painter().layout_no_wrap(s.name().into(), font.clone(), INK).size().x + 30.0).collect();
+    let (rect, _) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 6.0, 32.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 16.0, rgba(255, 255, 255, 8));
+    p.rect_stroke(rect, 16.0, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+    let mut x = rect.left() + 3.0;
+    for (s, w) in seg.iter().zip(&widths) {
+        let r = Rect::from_min_size(pos2(x, rect.top() + 3.0), vec2(*w, rect.height() - 6.0));
+        x += w;
+        let resp = ui.interact(r, ui.scope_id().with(("side-switch", *s as u8)), Sense::click());
+        let on = *s == side && screen != Screen::Shell || *s == side && screen == Screen::Shell && side == Side::Replay;
+        let p = ui.painter();
+        if on {
+            bronze(p, r, 13.0, 1.4);
+            p.rect_stroke(r, 13.0, Stroke::new(1.0, gold_a(150)), egui::StrokeKind::Inside);
+        } else if resp.hovered() {
+            p.rect_filled(r, 13.0, rgba(255, 255, 255, 12));
+        }
+        p.text(r.center(), Align2::CENTER_CENTER, s.name(), font.clone(), if on { GOLD_HI } else if resp.hovered() { INK } else { MUTED });
+        let tip = if *s == side { format!("Back to {}", s.name()) } else { format!("Switch to {}", s.name()) };
+        if resp.on_hover_text(tip).clicked() {
+            *act = Some(Action::ChooseSide(*s));
         }
     }
 }

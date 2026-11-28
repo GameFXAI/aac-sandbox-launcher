@@ -12,6 +12,7 @@
 
 use crate::core::*;
 use crate::net;
+use crate::firstrun::{self, Side, View};
 use crate::{find, library, recorder, settings, signin, transfer, update};
 
 mod events;
@@ -29,6 +30,7 @@ use eframe::egui::{self, Rect, Stroke, pos2, vec2};
 use events::Event;
 use report::ReportForm;
 use screens::library::Lib;
+use screens::setup::SetupUi;
 use screens::shares::{Do, Hub};
 use screens::transfer::Xfer;
 use std::process::Child;
@@ -182,6 +184,21 @@ enum Action {
     OpenShare(Option<i32>),
     /// sharing, friends and the guild (screens/shares.rs)
     Shares(Do),
+    /// after signing in: open this side and keep it for the next start (screens/chooser.rs)
+    ChooseSide(Side),
+    /// the full-window choice between PTS and Replay again
+    ShowChooser,
+    /// the first-run setup (screens/setup.rs): the next step
+    SetupNext,
+    SetupBack,
+    /// look for AA Classic again
+    SetupSearch,
+    SetupPickFolder,
+    /// bring the ticked lines over (this PC's now, the account's after the sign-in), then on
+    SetupCarry,
+    SetupSkipCarry,
+    /// done: to the sign-in card (true: the sign-up form)
+    SetupFinish(bool),
 }
 
 /// What a sign-in proves the account with, kept only in memory (the password) or sealed on disk (the token).
@@ -268,6 +285,12 @@ struct App {
     pics: pictures::Pictures,
     /// the recordings' real pictures, as they come from the server
     thumbs: pictures::Thumbs,
+    /// the first-run setup, while it is up (screens/setup.rs)
+    setup: Option<SetupUi>,
+    /// the chooser between PTS and Replay is up although a side was chosen before (firstrun::view)
+    choosing: bool,
+    /// what the setup ticked that goes to the account: sent right after the sign-in
+    carry_after_signin: Vec<&'static str>,
 }
 
 impl App {
@@ -349,7 +372,39 @@ impl App {
             hub: Hub::default(),
             pics,
             thumbs: Default::default(),
+            setup: None,
+            choosing: false,
+            carry_after_signin: vec![],
         };
+        // the first start: the setup (for screenshots AAEMU_SANDBOX_SETUP=folder|folder-missing|carry|done shows a step)
+        let forced = std::env::var("AAEMU_SANDBOX_SETUP").ok().filter(|v| !v.trim().is_empty());
+        if firstrun::needs_setup(&a.cfg, a.saved.is_some(), forced.is_some()) {
+            let search = if forced.as_deref() == Some("folder-missing") {
+                firstrun::Search::NotFound
+            } else {
+                firstrun::Search::from(a.cfg.aac_dir.clone().filter(|d| find::is_aac(d)).map(|dir| find::Hit { dir, how: a.aac_how.unwrap_or("the folder saved before") }))
+            };
+            let mut flow = firstrun::Setup::new(search, transfer_docs_present());
+            match forced.as_deref() {
+                Some("carry") => flow.next(),
+                Some("done") => {
+                    flow.next();
+                    flow.next();
+                }
+                _ => {}
+            }
+            if flow.has_profile {
+                a.rescan();
+            }
+            a.setup = Some(SetupUi::new(flow));
+        }
+        // for screenshots: AAEMU_SANDBOX_SIDE=chooser|pts|replay opens that view once signed in (not kept)
+        match std::env::var("AAEMU_SANDBOX_SIDE").as_deref() {
+            Ok("chooser") => a.choosing = true,
+            Ok("pts") => a.cfg.side = Some(Side::Pts),
+            Ok("replay") => a.cfg.side = Some(Side::Replay),
+            _ => {}
+        }
         if let Some(s) = &a.saved {
             a.cfg.username = s.username.clone();
             // the last list at once (the plan too), and a fresh one off the window's thread
@@ -517,7 +572,15 @@ impl App {
             }
             Action::ImportPack => self.import_pack(),
             Action::ExportPack => self.export_pack(),
-            Action::Play => self.press_play(),
+            Action::Play => {
+                // PTS plays the arena: never a replay or session the Library lined up before
+                if self.cfg.side == Some(Side::Pts) {
+                    self.lib.pending = None;
+                    self.lib.session_pending = None;
+                    self.lib.at_login = None;
+                }
+                self.press_play()
+            }
             Action::SignIn => self.sign_in(),
             Action::SignUp => self.start_signup(),
             Action::Report => {
@@ -617,6 +680,48 @@ impl App {
                 }
             }
             Action::Shares(d) => self.shares_do(d),
+            Action::ChooseSide(side) => {
+                firstrun::choose(&mut self.cfg, side);
+                let _ = self.cfg.save(&self.paths);
+                self.choosing = false;
+                if self.page.section() == Section::Account {
+                    self.page = Page::Captures;
+                }
+                self.say(format!("{} chosen", side.name()));
+            }
+            Action::ShowChooser => self.choosing = true,
+            a @ (Action::SetupNext | Action::SetupBack | Action::SetupSearch | Action::SetupPickFolder | Action::SetupCarry | Action::SetupSkipCarry | Action::SetupFinish(_)) => self.setup_do(a),
+        }
+    }
+}
+
+/// What fills the window below the title bar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::gui) enum Screen {
+    /// signed out, first start: the setup stepper
+    Setup,
+    /// signed out: the welcome page and its sign-in card
+    Welcome,
+    /// signed in: PTS or Replay?
+    Chooser,
+    /// signed in, the PTS side
+    Pts,
+    /// the rail and its pages: the Replay side, and the account's pages (signed in or out)
+    Shell,
+}
+
+impl App {
+    pub(in crate::gui) fn screen(&self) -> Screen {
+        if self.page.section() == Section::Account {
+            return Screen::Shell;
+        }
+        if !self.signed_in() {
+            return if self.setup.is_some() { Screen::Setup } else { Screen::Welcome };
+        }
+        match firstrun::view(&self.cfg, self.choosing) {
+            View::Chooser => Screen::Chooser,
+            View::Side(Side::Pts) => Screen::Pts,
+            View::Side(Side::Replay) => Screen::Shell,
         }
     }
 }
@@ -646,10 +751,17 @@ impl eframe::App for App {
         let body = Rect::from_min_max(pos2(full.left(), top.bottom()), pos2(full.right(), bottom.top()));
 
         let mut act = None;
-        // the account's pages work signed out too (Settings, the transfer, the log); the rest wants a sign-in
-        let shell = self.signed_in() || self.page.section() == Section::Account;
-        self.title_bar(root, top, shell, &mut act);
-        if shell {
+        let screen = self.screen();
+        // the full-window screens (the setup, the chooser) take the status bar's place too
+        let whole = Rect::from_min_max(body.min, full.max);
+        self.title_bar(root, top, screen, &mut act);
+        if screen == Screen::Setup {
+            self.setup_screen(root, whole, &mut act);
+        } else if screen == Screen::Chooser {
+            self.chooser(root, whole, &mut act);
+        } else if screen == Screen::Pts {
+            self.pts_page(root, body, &mut act);
+        } else if screen == Screen::Shell {
             let rail = Rect::from_min_max(body.min, pos2(body.left() + RAIL_W, body.bottom()));
             self.rail(root, rail, &mut act);
             let rest = Rect::from_min_max(pos2(rail.right(), body.top()), body.max);
@@ -690,7 +802,9 @@ impl eframe::App for App {
         } else {
             self.welcome(root, body, &mut act);
         }
-        self.status_bar(root, bottom, &mut act);
+        if !matches!(screen, Screen::Setup | Screen::Chooser) {
+            self.status_bar(root, bottom, &mut act);
+        }
         if self.offer {
             self.offer_dialog(&ctx, &mut act);
         }

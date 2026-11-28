@@ -52,6 +52,29 @@ folder and compares it at every start. When this exe and version were recorded w
 "This install looks modified" and asks for a reinstall; Play still works. A new version, another folder or a debug
 build is never flagged.
 
+## First start and the two sides
+
+**First-run setup.** On the first start (no `setup_done` in launcher.json and no remembered sign-in) the window walks
+through three steps before the sign-in card (`src/firstrun.rs`, `src/gui/screens/setup.rs`):
+
+1. **AA Classic**: the folder the search below found by itself, or one picked by hand. Going on without one is allowed;
+   Settings can pick it later.
+2. **Bring over**: the "From AA Classic" checklist (`transfer.rs`). Graphics and sound and interface options move at
+   once into the launcher's own profile, with a backup Undo puts back. Keybinds, game options and action bars from a
+   recording go to the account right after the sign-in. The window layout needs the client's own characters, so it
+   waits for the first game. The step is skipped when this PC has no `Documents\AAClassic`.
+3. **Done**: what was set, then **Sign in** or **Create an account** (first, with an invite from the installer).
+
+**PTS or Replay.** After signing in, a full-window chooser shows two pictures (`tools/make_mode_art.py`, drawn in code)
+in greyscale; the one under the mouse comes to colour. **PTS** is a page with **Play PTS**: the same start as PLAY, on
+the server the launcher always uses (the arena box at `core::DEFAULT_SERVER` runs the `pts` game package and puts every
+account into the arena), never with a replay the Library lined up. **Replay** is the Library, Community and Guild. The
+choice is kept in launcher.json (`side`), so the next start opens that side. The **PTS | Replay** switch in the title
+bar changes sides, and the account menu's "Choose PTS or Replay" brings the chooser back.
+
+For screenshots: `AAEMU_SANDBOX_SETUP=folder|folder-missing|carry|done`, `AAEMU_SANDBOX_SIDE=chooser|pts|replay` and
+`AAEMU_SANDBOX_HOVER=pts|replay|none`, with `AAEMU_SANDBOX_ROOT` pointing at a scratch folder.
+
 ## Finding AA Classic
 
 Without a saved folder the launcher looks, in this order: the uninstall entries of AA Classic's installer (in all four

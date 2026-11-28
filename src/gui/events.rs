@@ -135,6 +135,8 @@ impl App {
                             if self.page.section() == crate::gui::Section::Account {
                                 self.page = Page::Captures;
                             }
+                            // what the first-run setup kept for the account goes now
+                            self.carry_now_signed_in();
                         }
                         Err(e) => {
                             if e == net::explain("BadSession") {

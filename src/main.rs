@@ -8,6 +8,7 @@ mod camera;
 mod cli;
 mod core;
 mod find;
+mod firstrun;
 mod gui;
 mod install;
 mod integrity;
