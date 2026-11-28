@@ -199,11 +199,14 @@ pub fn info(server: &Server) -> Result<Info, String> {
     r.into_json().map_err(|e| format!("the server's answer was not understood: {e}"))
 }
 
+/// What `pack` says when the server answers 404 (addons.rs asks /api/info again then).
+pub const NO_SUCH_PACK: &str = "the server does not have the addon pack it names";
+
 /// Downloads the server's addon pack with this id (addons.rs checks it before anything is written).
 pub fn pack(server: &Server, id: &str) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let r = ureq::AgentBuilder::new().timeout(Duration::from_secs(120)).redirects(0).build().get(&format!("{}/api/packs/{id}", api_url(server)?)).call().map_err(|e| match e {
-        ureq::Error::Status(404, _) => "the server does not have the addon pack it names".to_string(),
+        ureq::Error::Status(404, _) => NO_SUCH_PACK.to_string(),
         e => failed(e),
     })?;
     let mut out = Vec::new();

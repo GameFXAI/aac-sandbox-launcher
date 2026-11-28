@@ -9,6 +9,7 @@
 //! --server is a bare address (a development server: the client gets the password hash) or a link to a server's
 //! account API (https://..., or http:// on this PC): then --password is checked there and the client gets a ticket.
 //!   aac-sandbox-launcher remove [--profile]
+//!   aac-sandbox-launcher version                       this launcher's version (manifest make asks the exe)
 //!   aac-sandbox-launcher update [--check]              a newer launcher from the signed manifest
 //!   aac-sandbox-launcher manifest keygen|make|sign     for the owner: sign a release (see update.rs)
 //!   aac-sandbox-launcher settings copy [--from FILE]   your display and sound settings from AA Classic (read only)
@@ -17,7 +18,7 @@
 //!                                   preview, then moves the ticked parts; --dry-run only shows it
 //!   aac-sandbox-launcher transfer undo [--user U --password P]   puts back what the last transfer replaced
 //!   aac-sandbox-launcher addons [--server <link>]     install the addons the server names (play does this too)
-//!   aac-sandbox-launcher recorder setup|on|off|admin|remove|status|send [--user U (--password P | --token T)]   record AA Classic
+//!   aac-sandbox-launcher recorder setup|on|off|update|admin|remove|status|send [--user U (--password P | --token T)]   record AA Classic
 //!                                   and send your fights to your replays (see recorder.rs; send uses the remembered
 //!                                   sign-in when no --user is given)
 //!   aac-sandbox-launcher art                           put the signed AA REPLAY art in our copy (play does this too)
@@ -155,6 +156,15 @@ fn go(args: &[String]) -> Result<(), String> {
             use crate::recorder;
             let say = |l: String| println!("{l}");
             match args.get(1).map(String::as_str) {
+                Some("update") => match recorder::refresh(&paths, &say)? {
+                    Some(o) if o.replaced => {
+                        let l = format!("recorder updated to {}{}", o.version, if o.was_running { ", and started again" } else { "" });
+                        log_line(&paths, &l);
+                        println!("{l}");
+                    }
+                    Some(o) => println!("the recorder is up to date ({})", o.version),
+                    None => println!("the recorder is not set up here: recorder setup puts it in place"),
+                },
                 Some("setup") | Some("on") => {
                     recorder::turn_on(&paths, &say)?;
                     log_line(&paths, "recorder on");
@@ -231,6 +241,7 @@ fn go(args: &[String]) -> Result<(), String> {
             let _ = cfg.save(&paths);
             println!("account {name} created");
         }
+        "version" => println!("aac-sandbox-launcher {}", update::VERSION),
         "update" => {
             println!("this launcher is version {}", update::VERSION);
             if cfg.update_manifest().is_empty() {
@@ -262,7 +273,16 @@ fn go(args: &[String]) -> Result<(), String> {
                     println!("public key, for UPDATE_KEY in src/update.rs: {public}");
                 }
                 Some("make") => {
-                    let text = update::manifest_for(&PathBuf::from(arg(2)?), &arg(3)?, &arg(4)?)?;
+                    // the exe must be the version the manifest names: otherwise every launcher takes the same
+                    // update again at every start
+                    let exe = PathBuf::from(arg(2)?);
+                    match update::exe_version(&exe) {
+                        Ok(v) if v == arg(3)? => {}
+                        Ok(v) => return Err(format!("{} is version {v}, not {}: build it with that version in Cargo.toml", exe.display(), arg(3)?)),
+                        Err(e) if flag(args, "--unchecked") => eprintln!("warning: {e}"),
+                        Err(e) => return Err(format!("{e} (--unchecked makes the manifest anyway)")),
+                    }
+                    let text = update::manifest_for(&exe, &arg(3)?, &arg(4)?)?;
                     std::fs::write(arg(5)?, &text).map_err(|e| e.to_string())?;
                     println!("{text}");
                 }

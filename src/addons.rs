@@ -164,16 +164,32 @@ pub fn ensure(paths: &Paths, server: &Server) -> Result<Option<String>, String> 
     if !matches!(server, Server::Api { .. }) {
         return Ok(None);
     }
-    let id = net::info(server)?.addon_pack;
-    if id.is_empty() || is_installed(paths, &id) {
-        return Ok(None);
+    let mut id = net::info(server)?.addon_pack;
+    for attempt in 0..3 {
+        if id.is_empty() || is_installed(paths, &id) {
+            return Ok(None);
+        }
+        if !crate::vault::valid_id(&id) {
+            return Err("the server names an addon pack in a form this launcher does not know".into());
+        }
+        match net::pack(server, &id) {
+            Ok(bytes) => {
+                let addons = install(paths, &bytes, Some(&id))?;
+                return Ok(Some(format!("server addons installed: {}", addons.join(", "))));
+            }
+            // an addon changed on the server between the two calls (a server older than the one that keeps the
+            // packs before the current one): the id it names now
+            Err(e) if attempt < 2 && e == net::NO_SUCH_PACK => {
+                let now = net::info(server)?.addon_pack;
+                if now == id {
+                    return Err(e);
+                }
+                id = now;
+            }
+            Err(e) => return Err(e),
+        }
     }
-    if !crate::vault::valid_id(&id) {
-        return Err("the server names an addon pack in a form this launcher does not know".into());
-    }
-    let bytes = net::pack(server, &id)?;
-    let addons = install(paths, &bytes, Some(&id))?;
-    Ok(Some(format!("server addons installed: {}", addons.join(", "))))
+    Err(net::NO_SUCH_PACK.into())
 }
 
 #[cfg(test)]
@@ -202,6 +218,34 @@ mod tests {
 
     fn read(p: &Paths, rel: &str) -> String {
         fs::read_to_string(addon_dir(p).join(rel)).unwrap()
+    }
+
+    #[test]
+    fn a_pack_changed_on_the_server_while_asked_for_is_fetched_by_its_new_id() {
+        use crate::update::serve::{self, Route};
+        let p = tmp("race");
+        let (old_id, _) = pack(&[("pts_menu/main.lua", b"-- 1")]);
+        let (new_id, new_bytes) = pack(&[("pts_menu/main.lua", b"-- 2")]);
+        let info = |id: &str| Route::Ok(format!(r#"{{"name":"Arena","builds":["297"],"addonPack":"{id}","signup":"open","ticketsOnly":true}}"#).into_bytes());
+        // /api/info names the old pack; by the time it is asked for, the server has made the new one
+        let (base, routes) = serve::start(vec![
+            ("/api/info", Route::Seq(vec![info(&old_id), info(&new_id)])),
+            (&format!("/api/packs/{new_id}"), Route::Ok(new_bytes)),
+        ]);
+        let server = Server::parse(&base).unwrap();
+        assert_eq!(ensure(&p, &server).unwrap().unwrap(), "server addons installed: pts_menu");
+        assert!(is_installed(&p, &new_id));
+        assert_eq!(read(&p, "pts_menu/main.lua"), "-- 2");
+        // in place: nothing is downloaded again
+        assert_eq!(ensure(&p, &server).unwrap(), None);
+        // a server that names a pack it does not have, again and again: said, not looped on
+        let (missing, _) = pack(&[("pts_menu/main.lua", b"-- 3")]);
+        routes.lock().unwrap().insert("/api/info".into(), info(&missing));
+        assert_eq!(ensure(&p, &server).unwrap_err(), net::NO_SUCH_PACK);
+        // the server is down: Play stops with that, the addons in place stay
+        let down = Server::parse(&serve::offline()).unwrap();
+        assert!(ensure(&p, &down).is_err());
+        assert!(is_installed(&p, &new_id));
     }
 
     #[test]

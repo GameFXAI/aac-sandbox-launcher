@@ -374,6 +374,16 @@ impl App {
                 }
             });
         }
+        // a recorder that is set up takes a newer signed pack now (stopped, replaced, started again)
+        let (paths, tx) = (a.paths.clone(), a.tx.clone());
+        std::thread::spawn(move || {
+            let line = match crate::recorder::refresh(&paths, &|_| {}) {
+                Ok(Some(o)) if o.replaced => format!("recorder updated to {}{}", o.version, if o.was_running { ", and started again" } else { "" }),
+                Ok(_) => return,
+                Err(e) => format!("recorder update: {e}"),
+            };
+            let _ = tx.send(Event::Line(line));
+        });
         a
     }
 

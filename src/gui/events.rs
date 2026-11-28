@@ -181,16 +181,50 @@ impl App {
                 }
                 Event::Update(r) => {
                     self.say(format!("launcher {} is available (this is {})", r.version, update::VERSION));
+                    let version = r.version.clone();
                     self.update = Some(r);
+                    // taken at once when nothing is going on (no game, no sign-in, no download): testers never
+                    // have to press anything; otherwise the "Update to" button waits for them. A version that was
+                    // put back once because it did not start is only taken by the button.
+                    let skipped = std::env::current_exe().is_ok_and(|exe| update::skipped(&exe).as_deref() == Some(version.as_str()));
+                    if !self.busy && !self.asking && self.child.is_none() && !skipped {
+                        self.update_launcher();
+                    }
                 }
                 Event::Updated(r) => {
                     self.busy = false;
                     match r {
                         Ok(exe) => {
-                            // the new launcher takes over
+                            // the new launcher takes over. This window hides; a thread watches the new one for a few
+                            // seconds (a hidden window gets no frames, so nothing here waits on the window): up, and
+                            // this process ends; dead, and the launcher from before is put back and started again
                             self.say("launcher updated: restarting");
-                            if std::process::Command::new(&exe).spawn().is_ok() {
-                                ctx.send_viewport_cmd(ViewportCommand::Close);
+                            let version = self.update.as_ref().map(|r| r.version.clone()).unwrap_or_default();
+                            let log = self.paths.clone();
+                            match std::process::Command::new(&exe).spawn() {
+                                Ok(mut child) => {
+                                    self.busy = true;
+                                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                                    std::thread::spawn(move || {
+                                        let line = match update::settle(&mut child, update::SETTLE) {
+                                            Ok(()) => format!("launcher {version} started"),
+                                            Err(e) => {
+                                                let back = update::roll_back(&exe, &version);
+                                                let line = format!("launcher {version}: {e}; put back: {back:?}");
+                                                if back.is_ok() {
+                                                    let _ = std::process::Command::new(&exe).spawn();
+                                                }
+                                                line
+                                            }
+                                        };
+                                        crate::core::log_line(&log, &line);
+                                        std::process::exit(0);
+                                    });
+                                }
+                                Err(e) => {
+                                    let back = update::roll_back(&exe, &version).map(|()| "the launcher from before is back".to_string()).unwrap_or_else(|e| e);
+                                    self.warn(format!("The new launcher could not be started ({e}): {back}."));
+                                }
                             }
                         }
                         Err(e) => self.say(format!("launcher update: {e}")),

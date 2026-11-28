@@ -44,6 +44,8 @@ const STALE_S: f64 = 30.0;
 const SEND_AT_MOST: usize = 10;
 /// The server's limit on one fight.
 const MAX_FIGHT: u64 = 1 << 20;
+/// How long a running recorder gets to stop before a new pack replaces it (tests make it short).
+static STOP_WAIT_S: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(15);
 
 fn manifest_url() -> String {
     std::env::var("AAREPLAY_RECORDER_MANIFEST").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| RECORDER_MANIFEST.to_string())
@@ -195,20 +197,64 @@ pub fn unpack(packed: &[u8], unpacked_size: u64, to: &Path) -> Result<(usize, Ve
     Ok((head.files.len(), head_bytes))
 }
 
+/// What `install_from` did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outcome {
+    /// the recorder in use now
+    pub dir: PathBuf,
+    /// its version (the signed manifest's)
+    pub version: String,
+    /// a new pack was put in place
+    pub replaced: bool,
+    /// the recorder was running before (and was stopped to be replaced)
+    pub was_running: bool,
+}
+
 /// Puts the newest signed recorder in place (once; again only when a newer one is published). Returns its folder.
-/// A running recorder is stopped first when it is replaced, and started again by the caller.
+/// A running recorder is stopped first when it is replaced, and started again by the caller (`turn_on`, `refresh`).
 pub fn install(paths: &Paths, say: &dyn Fn(String)) -> Result<PathBuf, String> {
-    let url = manifest_url();
-    let fresh = crate::update::fetch(&url, 1 << 20).and_then(|m| {
+    install_from(paths, say, &manifest_url(), crate::update::UPDATE_KEY).map(|o| o.dir)
+}
+
+/// The version of the recorder in use, from the signed manifest kept next to it.
+pub fn installed_version(paths: &Paths) -> Option<String> {
+    let d = installed(paths)?;
+    let id = d.file_name()?.to_string_lossy().into_owned();
+    let m: serde_json::Value = serde_json::from_slice(&fs::read(dir(paths).join(format!("{id}.json"))).ok()?).ok()?;
+    m["recorder"]["version"].as_str().map(str::to_string)
+}
+
+/// Whether a pack of `offered` may replace the one of `current`: never an older one (an old manifest, validly signed,
+/// served again must not bring an old recorder back), the same version again yes (a rebuilt pack of one version).
+fn may_replace(offered: &str, current: Option<&str>) -> bool {
+    match (crate::update::version(offered), current.and_then(crate::update::version)) {
+        (Some(o), Some(c)) => o >= c,
+        _ => true, // nothing to compare with: the signature is the check
+    }
+}
+
+/// Writes a small file whole or not at all (a crash in the middle never leaves `current.txt` empty).
+fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)
+}
+
+/// `install` from a given manifest address and key (tests serve their own, signed with their own key).
+pub fn install_from(paths: &Paths, say: &dyn Fn(String), url: &str, key: &str) -> Result<Outcome, String> {
+    let fresh = crate::update::fetch(url, 1 << 20).and_then(|m| {
         let sig = crate::update::fetch(&format!("{url}.sig"), 1024)?;
         let sig = String::from_utf8_lossy(&sig).trim().to_string();
-        read_manifest(&m, &sig, crate::update::UPDATE_KEY).map(|r| (r, m, sig))
+        read_manifest(&m, &sig, key).map(|r| (r, m, sig))
     });
+    let current = installed(paths);
+    let current_version = installed_version(paths);
+    let kept = |d: PathBuf| Outcome { dir: d, version: current_version.clone().unwrap_or_default(), replaced: false, was_running: false };
     let (r, manifest, sig) = match fresh {
         Ok(r) => r,
         Err(e) => {
-            if let Some(d) = installed(paths) {
-                return Ok(d); // offline: the one in place
+            if let Some(d) = current {
+                return Ok(kept(d)); // offline: the one in place
             }
             return Err(if e.contains("answered 404") { "the recorder is not published on the update host yet".into() } else { format!("cannot get the recorder: {e}") });
         }
@@ -217,12 +263,16 @@ pub fn install(paths: &Paths, say: &dyn Fn(String)) -> Result<PathBuf, String> {
     let target = root.join(&r.id);
     // the signed manifest stays next to the recorder: the admin task checks the recorder against it
     let keep = |root: &Path| fs::write(root.join(format!("{}.json", r.id)), &manifest).and_then(|()| fs::write(root.join(format!("{}.json.sig", r.id)), &sig));
-    if installed(paths).as_deref() == Some(target.as_path()) {
+    if current.as_deref() == Some(target.as_path()) {
         let _ = keep(&root);
         crate::admin::bring_up_to_date(paths);
-        return Ok(target);
+        return Ok(Outcome { dir: target, version: r.version, replaced: false, was_running: false });
     }
-    say(format!("Downloading the recorder ({} MB)…", r.size.div_ceil(1 << 20)));
+    if let Some(d) = current.clone().filter(|_| !may_replace(&r.version, current_version.as_deref())) {
+        say(format!("The update host offers recorder {}, older than {}: kept", r.version, current_version.clone().unwrap_or_default()));
+        return Ok(kept(d));
+    }
+    say(format!("Downloading the recorder {} ({} MB)…", r.version, r.size.div_ceil(1 << 20)));
     let packed = crate::update::fetch(&r.url, r.size)?;
     if packed.len() as u64 != r.size || sha_hex(&packed) != r.sha256.to_lowercase() {
         return Err("the recorder download is damaged or is not the one the manifest names".into());
@@ -239,14 +289,34 @@ pub fn install(paths: &Paths, say: &dyn Fn(String)) -> Result<PathBuf, String> {
     };
     let was_running = status(paths).running();
     if was_running {
+        say("Stopping the recorder to put the new one in place…".into());
         stop(paths);
-        wait_stopped(paths, 15);
+        wait_stopped(paths, STOP_WAIT_S.load(std::sync::atomic::Ordering::Relaxed));
+        if status(paths).running() {
+            // still writing: its files stay as they are, and the next start of the launcher tries again
+            let _ = fs::remove_file(data_dir(paths).join("stop.request"));
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(format!("the recorder did not stop in time: recorder {} is put in place the next time", r.version));
+        }
     }
+    // from here a failure starts the recorder from before again
+    let put_back = |e: String| -> String {
+        let _ = fs::remove_dir_all(&tmp);
+        if was_running && start(paths).is_err() {
+            return format!("{e} (and the recorder from before could not be started again)");
+        }
+        e
+    };
     let _ = fs::remove_dir_all(&target);
-    fs::rename(&tmp, &target).map_err(|e| format!("cannot put the recorder in place: {e}"))?;
-    keep(&root).and_then(|()| fs::write(root.join(format!("{}.header.json", r.id)), &header)).map_err(|e| format!("cannot put the recorder in place: {e}"))?;
-    fs::write(root.join("current.txt"), &r.id).map_err(|e| format!("cannot put the recorder in place: {e}"))?;
-    // older recorders are not needed any more (one still in use stays until the next time)
+    if let Err(e) = fs::rename(&tmp, &target) {
+        return Err(put_back(format!("cannot put the recorder in place: {e}")));
+    }
+    let written = keep(&root).and_then(|()| fs::write(root.join(format!("{}.header.json", r.id)), &header)).and_then(|()| write_whole(&root.join("current.txt"), r.id.as_bytes()));
+    if let Err(e) = written {
+        let _ = fs::remove_dir_all(&target);
+        return Err(put_back(format!("cannot put the recorder in place: {e}")));
+    }
+    // older recorders are not needed any more (the one from before has stopped, or was not running)
     if let Ok(rd) = fs::read_dir(&root) {
         for e in rd.flatten() {
             let p = e.path();
@@ -263,7 +333,24 @@ pub fn install(paths: &Paths, say: &dyn Fn(String)) -> Result<PathBuf, String> {
     if was_running || run_entry(paths).is_some() {
         let _ = set_run_entry(paths, true);
     }
-    Ok(target)
+    Ok(Outcome { dir: target, version: r.version, replaced: true, was_running })
+}
+
+/// At every launcher start, for a recorder that is set up: a newer signed pack is put in place and the recorder, when
+/// it was running, is started again from the new folder. `Ok(None)`: recording is not set up on this PC.
+pub fn refresh(paths: &Paths, say: &dyn Fn(String)) -> Result<Option<Outcome>, String> {
+    refresh_from(paths, say, &manifest_url(), crate::update::UPDATE_KEY)
+}
+
+pub fn refresh_from(paths: &Paths, say: &dyn Fn(String), url: &str, key: &str) -> Result<Option<Outcome>, String> {
+    if installed(paths).is_none() {
+        return Ok(None);
+    }
+    let o = install_from(paths, say, url, key)?;
+    if o.replaced && o.was_running {
+        start(paths).map_err(|e| format!("recorder {} is in place but did not start: {e}", o.version))?;
+    }
+    Ok(Some(o))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -323,6 +410,9 @@ fn wide(s: &str) -> Vec<u16> {
 pub fn run_entry(_paths: &Paths) -> Option<String> {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::*;
+    if cfg!(test) {
+        return None; // tests never read or write this PC's real sign-in entry
+    }
     let (k, v) = (wide(RUN_KEY), wide(RUN_VALUE));
     let mut buf = vec![0u16; 2048];
     let mut size = (buf.len() * 2) as u32;
@@ -339,6 +429,9 @@ pub fn set_run_entry(paths: &Paths, on: bool) -> Result<(), String> {
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::*;
     let (k, v) = (wide(RUN_KEY), wide(RUN_VALUE));
+    if cfg!(test) {
+        return if on && installed(paths).is_none() { Err("the recorder is not set up yet".into()) } else { Ok(()) };
+    }
     if !on {
         let r = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), v.as_ptr()) };
         return if r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND { Ok(()) } else { Err(format!("cannot remove the Windows sign-in entry (error {r})")) };
@@ -865,4 +958,170 @@ mod tests {
         assert_eq!(got.borrow().len(), 2);
         assert!(got.borrow().iter().all(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_digit() || c.is_ascii_uppercase())));
     }
+    // --- updates: a new signed pack reaches the PC --------------------------------------------------------------
+
+    fn key() -> (SigningKey, String) {
+        let k = SigningKey::from_bytes(&[11u8; 32]);
+        let public = hex::encode(k.verifying_key().to_bytes());
+        (k, public)
+    }
+
+    /// A pack of `version` with a pythonw.exe that really starts (a copy of where.exe: it ends at once, quietly) and
+    /// its signed manifest, served at `<base>/recorder.json` (+ .sig) and `<base>/<id>.pack.zst`.
+    fn publish(routes: &crate::update::serve::Routes, base: &str, k: &SigningKey, version: &str, script: &[u8]) -> String {
+        let pythonw = fs::read(std::env::var("SystemRoot").unwrap() + "\\System32\\where.exe").unwrap();
+        let files: Vec<(&str, &[u8])> = vec![("app/recorder.py", script), ("python/pythonw.exe", &pythonw)];
+        let head = serde_json::json!({ "format": 1, "version": version, "python": "3.13.17",
+            "files": files.iter().map(|(p, b)| serde_json::json!({ "path": p, "size": b.len(), "sha256": sha_hex(b) })).collect::<Vec<_>>() });
+        let hj = serde_json::to_vec(&head).unwrap();
+        let mut raw = MAGIC.to_vec();
+        raw.extend_from_slice(&(hj.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&hj);
+        for (_, b) in &files {
+            raw.extend_from_slice(b);
+        }
+        let packed = ruzstd::encoding::compress_to_vec(&raw[..], ruzstd::encoding::CompressionLevel::Fastest);
+        let id = sha_hex(&raw);
+        let m = serde_json::json!({ "recorder": { "id": id, "version": version, "url": format!("{base}/{id}.pack.zst"), "size": packed.len(),
+            "sha256": sha_hex(&packed), "unpacked_size": raw.len(), "python": "3.13.17" } }).to_string();
+        let mut r = routes.lock().unwrap();
+        r.insert(format!("/{id}.pack.zst"), crate::update::serve::Route::Ok(packed));
+        r.insert("/recorder.json.sig".into(), crate::update::serve::Route::Ok(hex::encode(k.sign(m.as_bytes()).to_bytes()).into_bytes()));
+        r.insert("/recorder.json".into(), crate::update::serve::Route::Ok(m.into_bytes()));
+        id
+    }
+
+    fn quiet() -> impl Fn(String) {
+        |_| {}
+    }
+
+    #[test]
+    fn a_new_pack_version_replaces_the_one_in_place_and_an_older_one_never_does() {
+        let (k, public) = key();
+        let p = Paths::at(tmp("upd-versions"));
+        let (base, routes) = crate::update::serve::start(vec![]);
+        let url = format!("{base}/recorder.json");
+        // nothing set up: refresh does nothing, the first install puts 1.4.0 in place
+        assert_eq!(refresh_from(&p, &quiet(), &url, &public).unwrap(), None);
+        let v140 = publish(&routes, &base, &k, "1.4.0", b"# 1.4.0");
+        let o = install_from(&p, &quiet(), &url, &public).unwrap();
+        assert!(o.replaced && !o.was_running);
+        assert_eq!((o.dir.clone(), installed_version(&p).as_deref()), (dir(&p).join(&v140), Some("1.4.0")));
+        // asked again: up to date, nothing downloaded
+        let again = refresh_from(&p, &quiet(), &url, &public).unwrap().unwrap();
+        assert!(!again.replaced);
+        // 1.4.1 is published: the next launcher start takes it, the 1.4.0 folder and its files go
+        let v141 = publish(&routes, &base, &k, "1.4.1", b"# 1.4.1");
+        let o = refresh_from(&p, &quiet(), &url, &public).unwrap().unwrap();
+        assert!(o.replaced);
+        assert_eq!(o.version, "1.4.1");
+        assert_eq!(fs::read(installed(&p).unwrap().join("app").join("recorder.py")).unwrap(), b"# 1.4.1");
+        assert!(!dir(&p).join(&v140).exists() && !dir(&p).join(format!("{v140}.json")).exists());
+        assert_eq!(fs::read_to_string(dir(&p).join("current.txt")).unwrap(), v141);
+        // an old manifest, validly signed, served again: kept at 1.4.1
+        publish(&routes, &base, &k, "1.3.1", b"# 1.3.1");
+        let o = refresh_from(&p, &quiet(), &url, &public).unwrap().unwrap();
+        assert!(!o.replaced);
+        assert_eq!((installed_version(&p).as_deref(), installed(&p).unwrap()), (Some("1.4.1"), dir(&p).join(&v141)));
+        // a rebuilt pack of the same version (another id) is taken
+        let rebuilt = publish(&routes, &base, &k, "1.4.1", b"# 1.4.1 rebuilt");
+        assert!(refresh_from(&p, &quiet(), &url, &public).unwrap().unwrap().replaced);
+        assert_eq!(installed(&p).unwrap(), dir(&p).join(&rebuilt));
+        let _ = fs::remove_dir_all(&p.root);
+    }
+
+    #[test]
+    fn a_bad_download_or_an_offline_host_leaves_the_recorder_in_place() {
+        let (k, public) = key();
+        let p = Paths::at(tmp("upd-bad"));
+        let (base, routes) = crate::update::serve::start(vec![]);
+        let url = format!("{base}/recorder.json");
+        // the first install with the host offline: said, nothing half made
+        assert!(install_from(&p, &quiet(), &format!("{}/recorder.json", crate::update::serve::offline()), &public).is_err_and(|e| e.contains("cannot get the recorder")));
+        assert!(install_from(&p, &quiet(), &url, &public).is_err_and(|e| e.contains("not published")));
+        let first = publish(&routes, &base, &k, "1.4.0", b"# 1.4.0");
+        install_from(&p, &quiet(), &url, &public).unwrap();
+        // 1.4.1: cut off half way, then other bytes, then a manifest signed with another key
+        let next = publish(&routes, &base, &k, "1.4.1", b"# 1.4.1");
+        let pack_path = format!("/{next}.pack.zst");
+        let whole = match routes.lock().unwrap().get(&pack_path).cloned() {
+            Some(crate::update::serve::Route::Ok(b)) => b,
+            _ => unreachable!(),
+        };
+        routes.lock().unwrap().insert(pack_path.clone(), crate::update::serve::Route::Cut(whole.clone(), whole.len() / 2));
+        assert!(refresh_from(&p, &quiet(), &url, &public).is_err());
+        let mut other = whole.clone();
+        *other.last_mut().unwrap() ^= 1;
+        routes.lock().unwrap().insert(pack_path.clone(), crate::update::serve::Route::Ok(other));
+        assert!(refresh_from(&p, &quiet(), &url, &public).is_err_and(|e| e.contains("damaged")));
+        routes.lock().unwrap().insert("/recorder.json.sig".into(), crate::update::serve::Route::Ok(b"00".repeat(64)));
+        assert!(!refresh_from(&p, &quiet(), &url, &public).unwrap().unwrap().replaced, "an unsigned manifest is the host being wrong: the recorder in place stays");
+        assert_eq!(installed(&p).unwrap(), dir(&p).join(&first));
+        assert!(fs::read_dir(dir(&p)).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".part")));
+        // the host offline: the one in place, and no error at a launcher start
+        let o = refresh_from(&p, &quiet(), &format!("{}/recorder.json", crate::update::serve::offline()), &public).unwrap().unwrap();
+        assert!(!o.replaced);
+        assert_eq!((o.dir, o.version.as_str()), (dir(&p).join(&first), "1.4.0"));
+        let _ = fs::remove_dir_all(&p.root);
+    }
+
+    /// A recorder that is "running": status.json names this test's own process, and a thread plays the recorder's
+    /// part (it sees stop.request and says "stopped"), unless `stops` is false.
+    fn fake_running(p: &Paths, stops: bool) -> std::thread::JoinHandle<bool> {
+        let data = data_dir(p);
+        fs::create_dir_all(&data).unwrap();
+        let write = |state: &str| fs::write(data.join("status.json"), serde_json::json!({ "state": state, "line": "", "pid": std::process::id(), "updated": now_s() }).to_string()).unwrap();
+        write("watching");
+        let data2 = data.clone();
+        std::thread::spawn(move || {
+            for _ in 0..200 {
+                if data2.join("stop.request").exists() {
+                    if stops {
+                        fs::write(data2.join("status.json"), serde_json::json!({ "state": "stopped", "line": "", "pid": 0, "updated": now_s() }).to_string()).unwrap();
+                    }
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            false
+        })
+    }
+
+    #[test]
+    fn a_running_recorder_is_stopped_replaced_and_started_again_and_one_that_will_not_stop_is_left_alone() {
+        STOP_WAIT_S.store(1, std::sync::atomic::Ordering::Relaxed);
+        let (k, public) = key();
+        let p = Paths::at(tmp("upd-running"));
+        let (base, routes) = crate::update::serve::start(vec![]);
+        let url = format!("{base}/recorder.json");
+        let first = publish(&routes, &base, &k, "1.4.0", b"# 1.4.0");
+        install_from(&p, &quiet(), &url, &public).unwrap();
+
+        // 1.4.1 while the recorder runs: asked to stop, replaced, started again (start() takes stop.request away)
+        let recorder = fake_running(&p, true);
+        let next = publish(&routes, &base, &k, "1.4.1", b"# 1.4.1");
+        let o = refresh_from(&p, &quiet(), &url, &public).unwrap().unwrap();
+        assert!(recorder.join().unwrap(), "the recorder was asked to stop");
+        assert!(o.replaced && o.was_running);
+        assert_eq!(installed(&p).unwrap(), dir(&p).join(&next));
+        assert!(!data_dir(&p).join("stop.request").exists(), "started again from the new folder");
+        assert!(!dir(&p).join(&first).exists());
+
+        // 1.4.2 while a recorder runs that does not stop: nothing is touched, said, and tried at the next start
+        let stuck = fake_running(&p, false);
+        let newest = publish(&routes, &base, &k, "1.4.2", b"# 1.4.2");
+        assert!(refresh_from(&p, &quiet(), &url, &public).is_err_and(|e| e.contains("did not stop")));
+        assert!(stuck.join().unwrap());
+        assert_eq!(installed(&p).unwrap(), dir(&p).join(&next), "the running recorder's folder stays whole");
+        assert!(dir(&p).join(&next).join("app").join("recorder.py").is_file());
+        assert!(!dir(&p).join(&newest).exists() && !dir(&p).join(format!("{newest}.part")).exists());
+        assert!(!data_dir(&p).join("stop.request").exists(), "the stop request is taken back");
+        // it has stopped by the next launcher start: 1.4.2 goes in
+        fs::write(data_dir(&p).join("status.json"), r#"{"state":"stopped"}"#).unwrap();
+        let o = refresh_from(&p, &quiet(), &url, &public).unwrap().unwrap();
+        assert!(o.replaced && !o.was_running);
+        assert_eq!(installed(&p).unwrap(), dir(&p).join(&newest));
+        let _ = fs::remove_dir_all(&p.root);
+    }
 }
+

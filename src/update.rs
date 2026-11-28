@@ -13,6 +13,14 @@
 //!
 //! Self-update is off until a manifest address is set: `MANIFEST_URL` below once the files have a home, or
 //! `manifest_url` in launcher.json. Signing is done with `aac-sandbox-launcher manifest keygen|sign` (cli.rs).
+//!
+//! The swap. Windows will not overwrite a running exe but will rename it: the new bytes go to `<exe>.new`, the running
+//! exe becomes `<exe>.old`, `.new` becomes the exe. A rename an antivirus scan holds up is tried again for a few
+//! seconds; a `.old` that cannot go (the launcher before this one still closing) is moved aside under another name.
+//! Any failure puts the running exe back. The window starts the new exe and hides; when the new one dies in its first
+//! seconds (`settle`), the old exe is put back (`roll_back`) and the window shows again, so a release that cannot start
+//! never locks a tester out of the updates that fix it. Leftovers (`.new`, `.old*`) go at the next start.
+//! Docs: Docs/Launcher/auto-updates.md in the server repo.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::Deserialize;
@@ -44,8 +52,8 @@ struct Manifest {
     launcher: Release,
 }
 
-/// "1.2.3" as numbers; None for anything else.
-fn version(v: &str) -> Option<[u32; 3]> {
+/// "1.2.3" as numbers; None for anything else. The recorder pack's versions are compared the same way.
+pub(crate) fn version(v: &str) -> Option<[u32; 3]> {
     let mut parts = v.trim().split('.');
     let out = [parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?];
     parts.next().is_none().then_some(out)
@@ -104,12 +112,47 @@ pub(crate) fn fetch(url: &str, limit: u64) -> Result<Vec<u8>, String> {
 
 /// Asks the manifest whether there is a newer launcher. `Ok(None)`: up to date, or self-update is off.
 pub fn check(manifest_url: &str) -> Result<Option<Release>, String> {
+    check_at(manifest_url, UPDATE_KEY, VERSION)
+}
+
+/// `check` with the key and the running version given (tests sign with their own key).
+pub(crate) fn check_at(manifest_url: &str, key: &str, current: &str) -> Result<Option<Release>, String> {
     if manifest_url.is_empty() {
         return Ok(None);
     }
     let manifest = fetch(manifest_url, MAX_MANIFEST)?;
     let sig = fetch(&format!("{manifest_url}.sig"), 1024)?;
-    read_manifest(&manifest, &String::from_utf8_lossy(&sig), UPDATE_KEY, VERSION)
+    read_manifest(&manifest, &String::from_utf8_lossy(&sig), key, current)
+}
+
+/// A rename, tried again for about three seconds: an antivirus scanning a file it just saw written holds it open.
+fn rename_patiently(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last = None;
+    for i in 0..13 {
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap())
+}
+
+/// Where the running exe goes: `<exe>.old`, or `<exe>.old.<n>` when `.old` is still held (the launcher before this one
+/// has not finished closing; its exe cannot be deleted while it runs).
+fn free_old_name(exe: &Path) -> PathBuf {
+    let old = with_suffix(exe, "old");
+    let _ = fs::remove_file(&old);
+    if !old.exists() {
+        return old;
+    }
+    (1..100).map(|n| with_suffix(exe, &format!("old.{n}"))).find(|p| {
+        let _ = fs::remove_file(p);
+        !p.exists()
+    }).unwrap_or(old)
 }
 
 /// Checks the downloaded exe against the release and puts it in the place of `exe`. The running exe cannot be
@@ -118,24 +161,89 @@ pub fn install(r: &Release, bytes: &[u8], exe: &Path) -> Result<(), String> {
     if bytes.len() as u64 != r.size || hex::encode(Sha256::digest(bytes)) != r.sha256.to_lowercase() {
         return Err("the downloaded update is damaged or is not the one the manifest names".into());
     }
-    let (new, old) = (with_suffix(exe, "new"), with_suffix(exe, "old"));
+    let new = with_suffix(exe, "new");
     let io = |e: std::io::Error| format!("cannot replace the launcher: {e}");
-    fs::write(&new, bytes).map_err(io)?;
-    strip_mark_of_the_web(&new);
-    let _ = fs::remove_file(&old);
-    fs::rename(exe, &old).map_err(io)?;
-    if let Err(e) = fs::rename(&new, exe) {
-        let _ = fs::rename(&old, exe); // put the running one back
+    let _ = fs::remove_file(&new);
+    if let Err(e) = fs::write(&new, bytes) {
+        let _ = fs::remove_file(&new); // a full disk leaves part of a file
         return Err(io(e));
     }
+    // what is on disk is what was checked (a disk that lies, or a scanner that changed it, is caught here)
+    if fs::read(&new).map(|b| b != bytes).unwrap_or(true) {
+        let _ = fs::remove_file(&new);
+        return Err("the update could not be written as it was downloaded".into());
+    }
+    strip_mark_of_the_web(&new);
+    let old = free_old_name(exe);
+    if let Err(e) = rename_patiently(exe, &old) {
+        let _ = fs::remove_file(&new);
+        return Err(io(e));
+    }
+    if let Err(e) = rename_patiently(&new, exe) {
+        let _ = rename_patiently(&old, exe); // put the running one back
+        let _ = fs::remove_file(&new);
+        return Err(io(e));
+    }
+    // the next start's clean_up removes it; roll_back finds it under this name
+    let _ = fs::write(with_suffix(exe, "previous"), old.file_name().unwrap_or_default().to_string_lossy().as_bytes());
     Ok(())
+}
+
+/// Puts the launcher from before the last update back at `exe` (the new one, `version`, did not start). The new exe
+/// is kept as `<exe>.bad` until the next start, and `<exe>.skip` remembers the version so it is not taken by itself
+/// again (only with the "Update to" button; a higher version is taken as usual).
+pub fn roll_back(exe: &Path, version: &str) -> Result<(), String> {
+    let name = fs::read_to_string(with_suffix(exe, "previous")).map_err(|_| "there is no launcher from before the update to put back".to_string())?;
+    let old = exe.with_file_name(name.trim());
+    if !old.is_file() {
+        return Err("the launcher from before the update is gone".into());
+    }
+    let bad = with_suffix(exe, "bad");
+    let _ = fs::remove_file(&bad);
+    let io = |e: std::io::Error| format!("cannot put the launcher from before back: {e}");
+    rename_patiently(exe, &bad).map_err(io)?;
+    if let Err(e) = rename_patiently(&old, exe) {
+        let _ = rename_patiently(&bad, exe);
+        return Err(io(e));
+    }
+    let _ = fs::remove_file(with_suffix(exe, "previous"));
+    let _ = fs::write(with_suffix(exe, "skip"), version);
+    Ok(())
+}
+
+/// The version that was put back once (`roll_back`), if any.
+pub fn skipped(exe: &Path) -> Option<String> {
+    fs::read_to_string(with_suffix(exe, "skip")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// How long a freshly installed launcher must stay up before the old one closes for good.
+pub const SETTLE: Duration = Duration::from_secs(8);
+
+/// Watches the new launcher for `wait`: `Ok` when it is still running then, or ended on its own with success (the
+/// player closed it); `Err` when it died (a crash at start, a missing DLL) or cannot be watched.
+pub fn settle(child: &mut std::process::Child, wait: Duration) -> Result<(), String> {
+    let until = std::time::Instant::now() + wait;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) if st.success() => return Ok(()),
+            Ok(Some(st)) => return Err(format!("the new launcher stopped at once ({st})")),
+            Ok(None) if std::time::Instant::now() >= until => return Ok(()),
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(format!("the new launcher cannot be watched: {e}")),
+        }
+    }
 }
 
 /// Downloads and installs a release over the running launcher. The caller starts the new exe and exits.
 pub fn apply(r: &Release) -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    install(r, &fetch(&r.url, r.size)?, &exe)?;
+    apply_to(r, &exe)?;
     Ok(exe)
+}
+
+/// `apply` over any exe path (tests). A download cut off, or longer than the release says, leaves `exe` as it was.
+pub(crate) fn apply_to(r: &Release, exe: &Path) -> Result<(), String> {
+    install(r, &fetch(&r.url, r.size)?, exe)
 }
 
 fn with_suffix(exe: &Path, suffix: &str) -> PathBuf {
@@ -166,9 +274,40 @@ pub fn has_mark_of_the_web(file: &Path) -> bool {
 pub fn clean_up() {
     if let Ok(exe) = std::env::current_exe() {
         strip_mark_of_the_web(&exe);
-        let _ = fs::remove_file(with_suffix(&exe, "old"));
-        let _ = fs::remove_file(with_suffix(&exe, "new"));
+        clean_up_at(&exe);
     }
+}
+
+/// `<exe>.new`, `<exe>.bad` and every `<exe>.old*` that can go (one still running stays until the next start).
+/// `<exe>.previous` goes with the last of them.
+fn clean_up_at(exe: &Path) {
+    let _ = fs::remove_file(with_suffix(exe, "new"));
+    let _ = fs::remove_file(with_suffix(exe, "bad"));
+    let Some(name) = exe.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { return };
+    let (old, mut left) = (format!("{name}.old"), false);
+    if let Some(Ok(rd)) = exe.parent().map(fs::read_dir) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            if n == old || n.starts_with(&format!("{old}.")) {
+                left |= fs::remove_file(e.path()).is_err();
+            }
+        }
+    }
+    if !left {
+        let _ = fs::remove_file(with_suffix(exe, "previous"));
+    }
+}
+
+/// The version an exe of this launcher says it is (`<exe> version`), for `manifest make`: a manifest whose version
+/// is not the exe's own would offer the same update again at every start.
+pub fn exe_version(exe: &Path) -> Result<String, String> {
+    let out = std::process::Command::new(exe).arg("version").output().map_err(|e| format!("cannot run {}: {e}", exe.display()))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let v = text.trim().rsplit(' ').next().unwrap_or("").to_string();
+    if !out.status.success() || version(&v).is_none() {
+        return Err(format!("{} did not say its version (an exe older than 0.3.6 cannot: check it by hand)", exe.display()));
+    }
+    Ok(v)
 }
 
 // --- for the owner: making keys and signing a manifest -------------------------------------------------------
@@ -197,9 +336,206 @@ pub fn manifest_for(exe: &Path, version: &str, url: &str) -> Result<String, Stri
     Ok(serde_json::to_string_pretty(&m).unwrap())
 }
 
+/// A small HTTP server on 127.0.0.1 for tests: each path answers with its route; anything else is a 404.
+#[cfg(test)]
+pub(crate) mod serve {
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    pub enum Route {
+        Ok(Vec<u8>),
+        Status(u16),
+        /// says it sends the whole body, sends only the first `n` bytes and hangs up (a connection cut off)
+        Cut(Vec<u8>, usize),
+        /// one answer per request, in order; the last one stays
+        Seq(Vec<Route>),
+    }
+
+    pub type Routes = Arc<Mutex<HashMap<String, Route>>>;
+
+    /// Starts the server; returns its base address ("http://127.0.0.1:port") and the routes, which a test may change.
+    pub fn start(routes: Vec<(&str, Route)>) -> (String, Routes) {
+        let routes: Routes = Arc::new(Mutex::new(routes.into_iter().map(|(p, r)| (p.to_string(), r)).collect()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let shared = routes.clone();
+        std::thread::spawn(move || {
+            for c in listener.incoming().flatten() {
+                let routes = shared.clone();
+                std::thread::spawn(move || answer(c, &routes));
+            }
+        });
+        (base, routes)
+    }
+
+    fn answer(mut c: std::net::TcpStream, routes: &Routes) {
+        let mut buf = Vec::new();
+        let mut b = [0u8; 1024];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            match c.read(&mut b) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&b[..n]),
+            }
+        }
+        let line = String::from_utf8_lossy(&buf).lines().next().unwrap_or("").to_string();
+        let path = line.split(' ').nth(1).unwrap_or("").to_string();
+        let route = {
+            let mut r = routes.lock().unwrap();
+            match r.get_mut(&path) {
+                Some(Route::Seq(v)) if v.len() > 1 => v.remove(0),
+                Some(Route::Seq(v)) => v[0].clone(),
+                Some(x) => x.clone(),
+                None => Route::Status(404),
+            }
+        };
+        let _ = match route {
+            Route::Ok(body) => c.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).and_then(|()| c.write_all(&body)),
+            Route::Status(code) => c.write_all(format!("HTTP/1.1 {code} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()),
+            Route::Cut(body, n) => c.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).and_then(|()| c.write_all(&body[..n])),
+            Route::Seq(_) => Ok(()),
+        };
+        let _ = c.flush();
+    }
+
+    /// An address where nothing listens (the host is offline).
+    pub fn offline() -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        format!("http://127.0.0.1:{port}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serve::Route;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("aar-upd-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn locked(path: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap()
+    }
+
+    #[test]
+    fn check_asks_the_signed_manifest_over_http_and_says_what_went_wrong() {
+        let (private, public) = keys();
+        let body = b"launcher 0.4.0".to_vec();
+        let m = manifest("0.4.0", "http://127.0.0.1:1/l.exe", &body);
+        let sig = sign(&m, &private).unwrap();
+        let (base, routes) = serve::start(vec![("/m.json", Route::Ok(m.clone())), ("/m.json.sig", Route::Ok(format!("{sig}\n").into_bytes()))]);
+        let url = format!("{base}/m.json");
+        assert_eq!(check_at(&url, &public, "0.3.5").unwrap().unwrap().version, "0.4.0");
+        assert_eq!(check_at(&url, &public, "0.4.0").unwrap(), None, "the same version is no update");
+        assert_eq!(check_at("", &public, "0.3.5").unwrap(), None, "no address: self-update is off");
+        // signed with another key, a signature missing, the manifest missing, the host offline
+        routes.lock().unwrap().insert("/m.json.sig".into(), Route::Ok(sign(&m, &hex::encode([3u8; 32])).unwrap().into_bytes()));
+        assert!(check_at(&url, &public, "0.3.5").is_err_and(|e| e.contains("not signed")));
+        routes.lock().unwrap().insert("/m.json.sig".into(), Route::Status(404));
+        assert!(check_at(&url, &public, "0.3.5").is_err_and(|e| e.contains("404")));
+        routes.lock().unwrap().insert("/m.json".into(), Route::Status(500));
+        assert!(check_at(&url, &public, "0.3.5").is_err_and(|e| e.contains("500")));
+        assert!(check_at(&format!("{}/m.json", serve::offline()), &public, "0.3.5").is_err_and(|e| e.contains("could not be reached")));
+    }
+
+    #[test]
+    fn a_cut_off_or_wrong_download_leaves_the_launcher_as_it_was() {
+        let d = scratch("cut");
+        let exe = d.join("launcher.exe");
+        fs::write(&exe, b"old launcher").unwrap();
+        let body = vec![7u8; 50_000];
+        let (base, routes) = serve::start(vec![("/l.exe", Route::Cut(body.clone(), 20_000))]);
+        let r = Release { version: "0.4.0".into(), url: format!("{base}/l.exe"), size: body.len() as u64, sha256: hex::encode(Sha256::digest(&body)) };
+        assert!(apply_to(&r, &exe).is_err(), "cut off");
+        // longer than the manifest says, and other bytes of the right length
+        routes.lock().unwrap().insert("/l.exe".into(), Route::Ok([body.clone(), vec![1]].concat()));
+        assert!(apply_to(&r, &exe).is_err_and(|e| e.contains("larger")));
+        routes.lock().unwrap().insert("/l.exe".into(), Route::Ok(vec![8u8; 50_000]));
+        assert!(apply_to(&r, &exe).is_err_and(|e| e.contains("damaged")));
+        routes.lock().unwrap().insert("/l.exe".into(), Route::Status(404));
+        assert!(apply_to(&r, &exe).is_err_and(|e| e.contains("404")));
+        assert_eq!(fs::read(&exe).unwrap(), b"old launcher");
+        assert!(!d.join("launcher.exe.new").exists() && !d.join("launcher.exe.old").exists());
+        // then the whole download: in place
+        routes.lock().unwrap().insert("/l.exe".into(), Route::Ok(body.clone()));
+        apply_to(&r, &exe).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), body);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_old_exe_still_held_is_moved_aside_and_roll_back_finds_it() {
+        let d = scratch("held");
+        let exe = d.join("launcher.exe");
+        fs::write(&exe, b"v2").unwrap();
+        // the launcher before this one is still closing: its exe (.old) can be neither deleted nor replaced
+        fs::write(d.join("launcher.exe.old"), b"v1").unwrap();
+        let hold = locked(&d.join("launcher.exe.old"));
+        let r = Release { version: "0.0.3".into(), url: "https://e.org/l.exe".into(), size: 2, sha256: hex::encode(Sha256::digest(b"v3")) };
+        install(&r, b"v3", &exe).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"v3");
+        assert_eq!(fs::read(d.join("launcher.exe.old.1")).unwrap(), b"v2");
+        assert_eq!(fs::read_to_string(d.join("launcher.exe.previous")).unwrap(), "launcher.exe.old.1");
+        // the new one did not start: v2 comes back, v3 waits as .bad, and its version is remembered
+        roll_back(&exe, "0.0.3").unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"v2");
+        assert_eq!(fs::read(d.join("launcher.exe.bad")).unwrap(), b"v3");
+        assert_eq!(skipped(&exe).as_deref(), Some("0.0.3"));
+        assert!(roll_back(&exe, "0.0.3").is_err(), "nothing more to put back");
+        // the next start: everything that can go goes; the held .old stays until it is let go
+        clean_up_at(&exe);
+        assert!(!d.join("launcher.exe.bad").exists());
+        assert!(d.join("launcher.exe.old").exists());
+        drop(hold);
+        clean_up_at(&exe);
+        assert!(!d.join("launcher.exe.old").exists());
+        assert_eq!(fs::read(&exe).unwrap(), b"v2");
+        assert_eq!(skipped(&exe).as_deref(), Some("0.0.3"), "the skip outlives the clean-up");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_launcher_exe_that_cannot_be_moved_stays_and_nothing_is_left_behind() {
+        let d = scratch("stuck");
+        let exe = d.join("launcher.exe");
+        fs::write(&exe, b"v1").unwrap();
+        let hold = locked(&exe);
+        let r = Release { version: "0.0.2".into(), url: "https://e.org/l.exe".into(), size: 2, sha256: hex::encode(Sha256::digest(b"v2")) };
+        assert!(install(&r, b"v2", &exe).is_err_and(|e| e.contains("cannot replace")));
+        drop(hold);
+        assert_eq!(fs::read(&exe).unwrap(), b"v1");
+        assert!(!d.join("launcher.exe.new").exists());
+        assert!(!d.join("launcher.exe.previous").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_new_launcher_that_dies_at_once_is_told_apart_from_one_that_stays_up() {
+        let run = |args: &[&str]| std::process::Command::new("cmd").args(args).stdout(std::process::Stdio::null()).spawn().unwrap();
+        assert!(settle(&mut run(&["/c", "exit 3"]), Duration::from_secs(5)).is_err_and(|e| e.contains("stopped at once")));
+        assert!(settle(&mut run(&["/c", "exit 0"]), Duration::from_secs(5)).is_ok(), "closed by the player");
+        let mut up = run(&["/c", "ping -n 20 127.0.0.1"]);
+        let t = std::time::Instant::now();
+        assert!(settle(&mut up, Duration::from_millis(800)).is_ok());
+        assert!(t.elapsed() < Duration::from_secs(5));
+        let _ = up.kill();
+    }
+
+    #[test]
+    fn manifest_make_reads_the_version_from_the_exe_itself() {
+        // an exe that is no launcher (here where.exe; never this test binary, which takes "version" as a test name and
+        // starts itself again) does not say a version, and manifest make refuses it
+        let other = PathBuf::from(std::env::var("SystemRoot").unwrap()).join("System32").join("where.exe");
+        assert!(exe_version(&other).is_err());
+    }
 
     fn keys() -> (String, String) {
         let key = SigningKey::from_bytes(&[7u8; 32]);
