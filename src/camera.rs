@@ -19,12 +19,24 @@
 //! - `camera.txt`       `{ unit = 23253, }` written by the replay addon: the unit to point at, 0 for our own
 //! - `camera_link.txt`  `{ beat = n, unit = m, }` written here about every half second: the addon sees the link runs
 //!   and stops pressing the game's back_camera key (its fallback without the link)
+//!
+//! The bar page turn, in the client's `Addon\pts_coach` folder. When a PTS setup puts a new class's skills on the
+//! action bars, the client takes the new bars but does not draw them until the bar page changes (or the next world
+//! entry), and the game offers addons no way to turn the page. So:
+//! - `bar_refresh.txt`  `{ n = "1764370000123", next = "SHIFT-down", prev = "SHIFT-up", }` written by the coach
+//!   addon: the new bar's number (text: milliseconds since 1970, so a server start never repeats one) and the
+//!   player's own page keys (as their key bindings write them)
+//! - `bar_done.txt`     `{ n = "1764370000123", }` written here once the link pressed next then prev in the game's
+//!   window (only while that window is in front, so the keys never go to another program); without it the addon
+//!   tells the player which keys to press
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const REQUEST: &str = "camera.txt";
 pub const HEARTBEAT: &str = "camera_link.txt";
+pub const BAR_REQUEST: &str = "bar_refresh.txt";
+pub const BAR_DONE: &str = "bar_done.txt";
 const OWNER: u64 = 0x15c;
 const TARGET: u64 = 0x160;
 
@@ -127,6 +139,81 @@ pub fn heartbeat_text(beat: u64, unit: u32) -> String {
     format!("{{\n    beat = {beat},\n    unit = {unit},\n}}\n")
 }
 
+/// A top-level `key = value,` line of a table the client wrote, a string's quotes taken off.
+pub fn table_field(text: &str, key: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let (k, v) = line.split_once('=')?;
+        (k.trim() == key).then(|| v.trim().trim_end_matches(',').trim().trim_matches('"').to_string())
+    })
+}
+
+/// What `bar_refresh.txt` asks: its number and the page keys as virtual-key chords (None: a key the link cannot press).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BarAsk {
+    pub n: String,
+    pub next: Option<Vec<u16>>,
+    pub prev: Option<Vec<u16>>,
+}
+
+pub fn parse_bar_request(text: &str) -> Option<BarAsk> {
+    let n = table_field(text, "n").filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))?;
+    let chord = |k: &str| table_field(text, k).and_then(|s| key_chord(&s));
+    Some(BarAsk { n, next: chord("next"), prev: chord("prev") })
+}
+
+pub fn bar_done_text(n: &str) -> String {
+    format!("{{\n    n = \"{n}\",\n}}\n")
+}
+
+/// A key as the client's bindings write it ("SHIFT-down", "CTRL-ALT-f1", "q") as virtual-key codes, modifiers first.
+pub fn key_chord(text: &str) -> Option<Vec<u16>> {
+    let parts: Vec<&str> = text.split('-').map(str::trim).collect();
+    let (key, mods) = parts.split_last()?;
+    let mut out = Vec::new();
+    for m in mods {
+        out.push(match m.to_ascii_lowercase().as_str() {
+            "shift" => 0x10,
+            "ctrl" | "control" => 0x11,
+            "alt" => 0x12,
+            _ => return None,
+        });
+    }
+    let k = key.to_ascii_lowercase();
+    let vk: u16 = match k.as_str() {
+        "up" => 0x26,
+        "down" => 0x28,
+        "left" => 0x25,
+        "right" => 0x27,
+        "pageup" | "prior" => 0x21,
+        "pagedown" | "next" => 0x22,
+        "home" => 0x24,
+        "end" => 0x23,
+        "insert" => 0x2d,
+        "delete" => 0x2e,
+        "space" => 0x20,
+        "tab" => 0x09,
+        "backspace" | "back" => 0x08,
+        "enter" | "return" => 0x0d,
+        _ if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => k.as_bytes()[0].to_ascii_uppercase() as u16,
+        _ if k.starts_with("numpad") => match k[6..].parse::<u16>() {
+            Ok(d @ 0..=9) => 0x60 + d,
+            _ => return None,
+        },
+        _ if k.len() >= 2 && k.starts_with('f') => match k[1..].parse::<u16>() {
+            Ok(f @ 1..=24) => 0x6f + f,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    out.push(vk);
+    Some(out)
+}
+
+/// Keys Windows sends with the extended flag (the arrow block): without it Shift+Down can arrive as the numpad's 2.
+pub fn extended_key(vk: u16) -> bool {
+    matches!(vk, 0x21..=0x28 | 0x2d | 0x2e)
+}
+
 #[cfg(windows)]
 mod win {
     use std::ffi::c_void;
@@ -139,6 +226,49 @@ mod win {
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ,
         PROCESS_VM_WRITE,
     };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW,
+        SendInput,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+    /// Whether the window in front belongs to the process `pid`.
+    pub fn in_front(pid: u32) -> bool {
+        let w = unsafe { GetForegroundWindow() };
+        if w.is_null() {
+            return false;
+        }
+        let mut owner = 0u32;
+        unsafe { GetWindowThreadProcessId(w, &mut owner) };
+        owner == pid
+    }
+
+    fn key(vk: u16, up: bool) -> INPUT {
+        let mut flags = if up { KEYEVENTF_KEYUP } else { 0 };
+        if super::extended_key(vk) {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+        }
+    }
+
+    fn send(inputs: &[INPUT]) -> bool {
+        let n = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
+        n as usize == inputs.len()
+    }
+
+    /// Presses a chord the way a hand does: keys down in order, held a moment (the game reads keys once a frame),
+    /// then up in reverse.
+    pub fn press(chord: &[u16]) -> bool {
+        let down: Vec<INPUT> = chord.iter().map(|&k| key(k, false)).collect();
+        let up: Vec<INPUT> = chord.iter().rev().map(|&k| key(k, true)).collect();
+        let ok = send(&down);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        send(&up) && ok
+    }
 
     pub struct Process(HANDLE, u32);
 
@@ -227,7 +357,30 @@ pub fn run(pid: u32, addon_dir: &Path, stop: &dyn Fn() -> bool, say: &dyn Fn(Str
     let mut link = Link::default();
     let mut beat = 0u64;
     let mut beat_at = Instant::now() - Duration::from_secs(10);
+    let bar_dir = addon_dir.join("pts_coach");
+    let bar_request = bar_dir.join(BAR_REQUEST);
+    // a request left by an earlier run is not this client's: only a newer number turns the page
+    let mut bar_seen = std::fs::read_to_string(&bar_request).ok().and_then(|t| parse_bar_request(&t)).map(|a| a.n);
+    let mut bar_looked = Instant::now();
     while p.alive() && !stop() {
+        if bar_looked.elapsed() >= Duration::from_millis(250) {
+            bar_looked = Instant::now();
+            if let Some(ask) = std::fs::read_to_string(&bar_request).ok().and_then(|t| parse_bar_request(&t)) {
+                if bar_seen.as_ref() != Some(&ask.n) && win::in_front(pid) {
+                    bar_seen = Some(ask.n.clone());
+                    if let (Some(next), Some(prev)) = (&ask.next, &ask.prev) {
+                        let ok = win::press(next) && {
+                            std::thread::sleep(Duration::from_millis(150));
+                            win::press(prev)
+                        };
+                        if ok {
+                            let _ = std::fs::write(bar_dir.join(BAR_DONE), bar_done_text(&ask.n));
+                            say(format!("camera link: turned the bar page for new bar {}", ask.n));
+                        }
+                    }
+                }
+            }
+        }
         if global.is_none() && looked.elapsed() >= Duration::from_secs(3) {
             // x2game is packed on disk: its code is only there to read once the client has unpacked it
             looked = Instant::now();
@@ -283,6 +436,31 @@ pub fn start(pid: u32, addon_dir: PathBuf, log: impl Fn(String) + Send + 'static
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bar_request_reads_the_addons_table_and_the_page_keys() {
+        let t = "{\n    prev = \"SHIFT-up\",\n    n = \"1764370000123\",\n    next = \"SHIFT-down\",\n}\n";
+        let a = parse_bar_request(t).unwrap();
+        assert_eq!(a.n, "1764370000123");
+        assert_eq!(a.next, Some(vec![0x10, 0x28]));
+        assert_eq!(a.prev, Some(vec![0x10, 0x26]));
+        assert_eq!(parse_bar_request("{\n    next = \"\",\n}\n"), None);
+        // a removed binding comes as an empty string: nothing to press, the addon tells the player instead
+        assert_eq!(parse_bar_request("{\n    n = \"2\",\n    next = \"\",\n    prev = \"\",\n}\n").unwrap().next, None);
+        assert_eq!(bar_done_text("1764370000123"), "{\n    n = \"1764370000123\",\n}\n");
+        assert_eq!(parse_bar_request("{\n    n = \"\",\n}\n"), None);
+    }
+
+    #[test]
+    fn key_chords_as_the_bindings_write_them() {
+        assert_eq!(key_chord("CTRL-ALT-f1"), Some(vec![0x11, 0x12, 0x70]));
+        assert_eq!(key_chord("q"), Some(vec![0x51]));
+        assert_eq!(key_chord("SHIFT-pagedown"), Some(vec![0x10, 0x22]));
+        assert_eq!(key_chord("NUMPAD7"), Some(vec![0x67]));
+        assert_eq!(key_chord("SHIFT-mousewheelup"), None);
+        assert_eq!(key_chord("WIN-down"), None);
+        assert!(extended_key(0x28) && !extended_key(0x51));
+    }
 
     /// A fake image with both patterns pointing at the global `g` (as in the 297 client: code at 0x18660 and
     /// 0x183e0, the global at 0xf69930).
