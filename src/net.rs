@@ -1029,6 +1029,8 @@ mod tests {
         let sent = h.join().unwrap();
         assert!(sent.starts_with("PUT /api/sessions/part/tok1/2 "), "{sent}");
         assert!(sent.to_ascii_lowercase().contains("content-type: application/octet-stream"));
+        // exactly the part's length: an R2 part URL signs Content-Length and refuses any other
+        assert!(sent.to_ascii_lowercase().contains("content-length: 10\r\n"), "{sent}");
         assert!(sent.ends_with("part bytes") && !sent.contains("password") && !sent.contains("session\""));
         let (s, h) = serve_once("403 Forbidden", "<Error/>");
         assert!(matches!(session_put_part(&s, "/api/sessions/part/tok1/2", b"x"), Err(SessionErr::Later(_))));
