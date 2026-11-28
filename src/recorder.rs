@@ -585,6 +585,29 @@ struct Sent {
     files: std::collections::BTreeMap<String, String>,
     /// fight file name -> the account its picture went to
     pictures: std::collections::BTreeMap<String, String>,
+    /// how many fights the account's plan keeps, as the server said at the last send (a tester's: all of them);
+    /// never fewer than `SEND_AT_MOST`
+    at_most: Option<usize>,
+}
+
+impl Sent {
+    fn at_most(&self) -> usize {
+        self.at_most.unwrap_or(SEND_AT_MOST).max(SEND_AT_MOST)
+    }
+}
+
+/// Writes down how many fights the plan keeps (the Library's `cap`; 0: not stated, nothing changes), so that many of
+/// the newest are sent: a tester's plan keeps them all, and every one goes.
+pub fn remember_cap(paths: &Paths, cap: u32) {
+    if cap == 0 {
+        return;
+    }
+    let mut sent = load_sent(paths);
+    let n = (cap as usize).max(SEND_AT_MOST);
+    if sent.at_most != Some(n) {
+        sent.at_most = Some(n);
+        let _ = fs::write(sent_file(paths), serde_json::to_vec_pretty(&sent).unwrap_or_default());
+    }
 }
 
 fn sent_file(paths: &Paths) -> PathBuf {
@@ -619,11 +642,12 @@ fn sent_and_waiting(paths: &Paths) -> (usize, usize) {
     (done, unsent(paths).len())
 }
 
-/// The newest ten fights not sent yet, oldest first so the newest ends up on top (the server keeps ten).
+/// The newest fights not sent yet (ten, or as many as the plan keeps when that is more), oldest first so the newest
+/// ends up on top.
 pub fn unsent(paths: &Paths) -> Vec<PathBuf> {
     let sent = load_sent(paths);
     let all = fights(paths);
-    let skip = all.len().saturating_sub(SEND_AT_MOST);
+    let skip = all.len().saturating_sub(sent.at_most());
     all.into_iter().skip(skip).filter(|p| !sent.files.contains_key(&name_of(p))).collect()
 }
 
@@ -684,7 +708,7 @@ pub fn send_pictures(paths: &Paths, account: &str, put: &dyn Fn(&str, &[u8]) -> 
     let mut sent = load_sent(paths);
     let mut n = 0;
     let all = fights(paths);
-    let skip = all.len().saturating_sub(SEND_AT_MOST);
+    let skip = all.len().saturating_sub(sent.at_most());
     for p in all.into_iter().skip(skip) {
         let name = name_of(&p);
         if sent.files.get(&name).map(String::as_str) != Some(account) || sent.pictures.get(&name).map(String::as_str) == Some(account) {
@@ -709,8 +733,12 @@ pub fn send_pictures(paths: &Paths, account: &str, put: &dyn Fn(&str, &[u8]) -> 
     n
 }
 
-/// Sends the new fights to the account's replays on `server`, then their pictures.
+/// Sends the new fights to the account's replays on `server`, then their pictures. First asks the Library how many the
+/// plan keeps (a tester's: all), so that many of the newest go.
 pub fn send(paths: &Paths, server: &crate::net::Server, username: &str, cred: crate::net::Cred) -> Result<usize, String> {
+    if let Ok(l) = crate::net::list_replays(server, username, cred) {
+        remember_cap(paths, l.cap);
+    }
     let n = send_new(paths, username, &|b| crate::net::upload_replay(server, username, cred, b))?;
     let put = |sha: &str, jpeg: &[u8]| crate::net::upload_picture(server, username, cred, sha, jpeg);
     send_pictures(paths, username, &put);
@@ -889,6 +917,12 @@ mod tests {
         assert_eq!(*got.borrow(), (2..12).collect::<Vec<u8>>());
         assert_eq!(send_new(&paths, "tester", &|_| panic!("nothing new")).unwrap(), 0);
         assert_eq!(sent_and_waiting(&paths), (10, 0)); // the two oldest are never sent
+        // the account turns out to be a tester's (cap 65,535): the two oldest go too, nothing twice
+        remember_cap(&paths, 65_535);
+        assert_eq!(sent_and_waiting(&paths), (10, 2));
+        assert_eq!(send_new(&paths, "tester", &|b| { got.borrow_mut().push(b[0]); Ok(()) }).unwrap(), 2);
+        assert_eq!(&got.borrow()[10..], &[0, 1]);
+        assert_eq!(sent_and_waiting(&paths), (12, 0));
     }
 
     #[test]

@@ -94,15 +94,22 @@ fn session_facts(s: &net::Session, now: i64) -> String {
         v.push(match library::days_left(s.expires_at / 1000, now) {
             0 => "goes today".to_string(),
             1 => "1 day left".to_string(),
+            d if d > KEPT_FOR_GOOD_DAYS => "kept".to_string(),
             d => format!("{d} days left"),
         });
     }
     v.join("  ·  ")
 }
 
+/// Beyond this many days a session is kept for good (a tester's plan keeps them about 179 years).
+const KEPT_FOR_GOOD_DAYS: i64 = 3650;
+
 /// "3 of 5 kept · each kept 30 days": the plan's sessions, as the server says them.
 fn sessions_kept(l: &Library) -> String {
     let n = l.sessions.len();
+    if l.is_tester() {
+        return format!("{n} kept  ·  no limits");
+    }
     match (l.session_cap, l.session_days) {
         (0, _) => format!("{n} kept"),
         (c, 0) => format!("{n} of {c} kept"),
@@ -208,7 +215,9 @@ fn shown(l: &Library, query: &str, visibility: usize, sort: usize) -> Vec<Replay
 
 /// "Replay+" / "Free" and the line under it, from the server's plan.
 pub fn plan_words(l: &Library) -> (String, String) {
-    if l.is_sub() {
+    if l.is_tester() {
+        ("Tester".into(), "No limits: every fight and whole session is kept and sent".into())
+    } else if l.is_sub() {
         let until = l.plan_expires_at.as_deref().and_then(library::parse_iso);
         let line = match until {
             Some(t) => format!("Keeping up to {} recordings · until {}", l.cap, library::date(t)),
@@ -1174,6 +1183,13 @@ mod tests {
         assert!(plan_words(&free).1.contains("newest 3"));
         let sub = Library { plan: "sub".into(), cap: 50, plan_expires_at: Some("2027-01-01T00:00:00Z".into()), ..Default::default() };
         assert_eq!(plan_words(&sub), ("Replay+".into(), "Keeping up to 50 recordings · until 1 Jan 2027".into()));
+        let tester = Library { plan: "tester".into(), cap: 65_535, session_cap: 65_535, session_days: 65_535, ..Default::default() };
+        assert!(tester.is_sub() && tester.is_tester());
+        assert_eq!(plan_words(&tester).0, "Tester");
+        assert_eq!(sessions_kept(&tester), "0 kept  ·  no limits");
+        assert_eq!(ending_soon(&tester), None);
+        let kept = net::Session { bytes: 1 << 20, expires_at: (library::now_unix() + 65_535 * 86_400) * 1000, ..Default::default() };
+        assert_eq!(session_facts(&kept, library::now_unix()), "1 MB  ·  kept");
         let soon = Library { plan: "sub".into(), plan_expires_at: Some(iso(library::now_unix() + 2 * 86_400)), ..Default::default() };
         assert_eq!(ending_soon(&soon), Some(2));
         assert_eq!(ending_soon(&sub), None);

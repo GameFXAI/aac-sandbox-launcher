@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 /// The server's limit on one session.
 pub const MAX_SESSION: u64 = 256 << 20;
-/// The free plan keeps five: older unsent ones are not sent.
+/// The free plan keeps five: older unsent ones are not sent, unless the plan keeps more (`State::at_most`).
 const SEND_AT_MOST: usize = 5;
 /// A part larger than this is not read into memory (the server's parts are 8 MiB).
 const MAX_PART: u64 = 64 << 20;
@@ -104,6 +104,9 @@ struct FileState {
 #[serde(default)]
 struct State {
     files: BTreeMap<String, FileState>,
+    /// how many sessions the account's plan keeps, as the server said at the last send (a tester's: all of them);
+    /// never fewer than `SEND_AT_MOST`
+    at_most: Option<usize>,
 }
 
 fn load(paths: &Paths) -> State {
@@ -134,14 +137,34 @@ impl State {
     fn never(&self, file: &str) -> bool {
         self.files.get(file).is_some_and(|f| f.never.is_some())
     }
+
+    fn at_most(&self) -> usize {
+        self.at_most.unwrap_or(SEND_AT_MOST).max(SEND_AT_MOST)
+    }
+}
+
+/// Writes down how many sessions the plan keeps (the Library's `session_cap`; 0: not stated, nothing changes), so
+/// that many of the newest are sent: a tester's plan keeps them all, and every one goes.
+pub fn remember_cap(paths: &Paths, cap: u32) -> Result<(), String> {
+    if cap == 0 {
+        return Ok(());
+    }
+    let mut st = load(paths);
+    let n = (cap as usize).max(SEND_AT_MOST);
+    if st.at_most == Some(n) {
+        return Ok(());
+    }
+    st.at_most = Some(n);
+    save(paths, &st)
 }
 
 fn unsent_in(st: &State, all: &[Entry], account: Option<&str>) -> Vec<Entry> {
-    let skip = all.len().saturating_sub(SEND_AT_MOST);
+    let skip = all.len().saturating_sub(st.at_most());
     all.iter().skip(skip).filter(|e| !st.sent(&e.file, account) && !st.never(&e.file)).cloned().collect()
 }
 
-/// The newest five sessions not sent to this account (None: to any), oldest first.
+/// The newest sessions the plan keeps (five unless the server said more) not sent to this account (None: to any),
+/// oldest first.
 #[cfg(test)]
 pub fn unsent(paths: &Paths, account: Option<&str>) -> Vec<Entry> {
     unsent_in(&load(paths), &index(paths), account)
@@ -371,8 +394,12 @@ pub fn send_sessions(paths: &Paths, account: &str, store: &dyn Store, say: &dyn 
     Ok(n)
 }
 
-/// Sends the new sessions to the account on `server`.
+/// Sends the new sessions to the account on `server`: first asks the Library how many the plan keeps (a tester's:
+/// all), then sends that many of the newest.
 pub fn send(paths: &Paths, server: &Server, username: &str, cred: Cred, say: &dyn Fn(String)) -> Result<usize, String> {
+    if let Ok(l) = crate::net::list_replays(server, username, cred) {
+        remember_cap(paths, l.session_cap)?;
+    }
     send_sessions(paths, username, &Net { server, username, cred }, say)
 }
 
@@ -653,6 +680,26 @@ mod tests {
         let f = Fake::new(10);
         assert_eq!(send_sessions(&p, "t", &f, &quiet).unwrap(), 5);
         assert_eq!(f.kept.borrow().iter().map(|(_, b)| b[0]).collect::<Vec<_>>(), (2..7).map(|i| bytes(5, 20 + i)[0]).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_tester_s_plan_keeps_them_all_so_every_session_goes() {
+        let p = tmp("tester-all");
+        let files: Vec<(String, Vec<u8>)> = (0..7).map(|i| (format!("c-{i}.session"), bytes(5, 40 + i as u8))).collect();
+        let refs: Vec<(&str, Vec<u8>)> = files.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
+        write(&p, &refs);
+        // a cap the server did not state, or one below five, changes nothing
+        remember_cap(&p, 0).unwrap();
+        remember_cap(&p, 3).unwrap();
+        assert_eq!(unsent(&p, Some("t")).len(), 5);
+        // the tester plan's cap (65,535): all seven, oldest first
+        remember_cap(&p, 65_535).unwrap();
+        assert_eq!(unsent(&p, Some("t")).len(), 7);
+        assert_eq!(counts(&p, Some("t")), (0, 7));
+        let f = Fake::new(10);
+        assert_eq!(send_sessions(&p, "t", &f, &quiet).unwrap(), 7);
+        assert_eq!(f.kept.borrow().iter().map(|(_, b)| b[0]).collect::<Vec<_>>(), (0..7).map(|i| bytes(5, 40 + i)[0]).collect::<Vec<_>>());
+        assert_eq!(counts(&p, Some("t")), (7, 0));
     }
 
     #[test]

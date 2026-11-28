@@ -387,7 +387,7 @@ pub struct ReplayShare {
 #[derive(Clone, Debug, Deserialize, Serialize, Default, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Library {
-    /// "free" or "sub"
+    /// "free", "sub" or "tester" (one of the first testers: no limits, everything kept)
     pub plan: String,
     /// when a sub ends (UTC, ISO 8601); none on the free plan
     pub plan_expires_at: Option<String>,
@@ -419,8 +419,14 @@ pub struct Session {
 }
 
 impl Library {
+    /// Replay+ or more: a tester has everything a subscriber has.
     pub fn is_sub(&self) -> bool {
-        self.plan == "sub"
+        self.plan == "sub" || self.is_tester()
+    }
+
+    /// One of the first testers: the server keeps every fight and session, so every one is sent.
+    pub fn is_tester(&self) -> bool {
+        self.plan == "tester"
     }
 }
 
