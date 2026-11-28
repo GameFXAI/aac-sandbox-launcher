@@ -1,6 +1,7 @@
 //! After signing in: the full-window choice between the launcher's two sides (firstrun.rs), and the PTS side's page.
 //!
-//! - The chooser: two big pictures side by side (tools/make_mode_art.py), in greyscale; the one under the mouse comes to
+//! - The chooser: two big pictures side by side (tools/make_mode_art.py: the AA REPLAY art kit's arena and open-world
+//!   loading screens), in greyscale; the one under the mouse comes to
 //!   colour. A click picks that side and keeps it for the next start.
 //! - PTS: the arena server. Its Play starts the game the way the status bar's Play does (the arena box at
 //!   `core::DEFAULT_SERVER` runs the `pts` game package and puts every account straight into the arena), never with a
@@ -155,7 +156,7 @@ impl App {
         let p = ui.painter().clone();
         let pad = 24.0;
         let pic = body.shrink(pad);
-        pictures::draw(&p, &self.pics.pts.colour, pic, 16, Color32::from_gray(205));
+        pictures::draw(&p, &self.pics.pts_wide, pic, 16, Color32::from_gray(205));
         // dark from the left, where the words are, and along the foot for the tiles
         let left = Rect::from_min_max(pic.min, pos2(pic.left() + pic.width() * 0.68, pic.bottom()));
         hgrad(&p, left, Color32::from_rgba_premultiplied(7, 6, 6, 238), bg_a(0));

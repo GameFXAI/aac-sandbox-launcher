@@ -65,8 +65,8 @@ through three steps before the sign-in card (`src/firstrun.rs`, `src/gui/screens
    waits for the first game. The step is skipped when this PC has no `Documents\AAClassic`.
 3. **Done**: what was set, then **Sign in** or **Create an account** (first, with an invite from the installer).
 
-**PTS or Replay.** After signing in, a full-window chooser shows two pictures (`tools/make_mode_art.py`, drawn in code)
-in greyscale; the one under the mouse comes to colour. **PTS** is a page with **Play PTS**: the same start as PLAY, on
+**PTS or Replay.** After signing in, a full-window chooser shows two pictures in greyscale (`tools/make_mode_art.py` cuts them from
+the AA REPLAY art kit's arena and open-world loading screens, `Art/aa-replay-kit/generated` in the server repo); the one under the mouse comes to colour. **PTS** is a page with **Play PTS**: the same start as PLAY, on
 the server the launcher always uses (the arena box at `core::DEFAULT_SERVER` runs the `pts` game package and puts every
 account into the arena), never with a replay the Library lined up. **Replay** is the Library, Community and Guild. The
 choice is kept in launcher.json (`side`), so the next start opens that side. The **PTS | Replay** switch in the title

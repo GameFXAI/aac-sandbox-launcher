@@ -16,9 +16,11 @@ pub struct Pictures {
     pub harbor: TextureHandle,
     pub wall: TextureHandle,
     pub crest: TextureHandle,
-    /// the mode chooser's two pictures (tools/make_mode_art.py), each in colour and in greyscale
+    /// the mode chooser's two pictures (tools/make_mode_art.py, cut from the AA REPLAY art kit's arena and open-world
+    /// loading screens), each in colour and in greyscale, and the arena one whole for the PTS page
     pub pts: Pair,
     pub replay: Pair,
+    pub pts_wide: TextureHandle,
 }
 
 /// A picture in colour and the same in greyscale: the chooser shows the grey one and brings the colour one in.
@@ -78,6 +80,7 @@ impl Pictures {
             crest: pic!(ctx, "crest"),
             pts: load_pair(ctx, "mode_pts", include_bytes!("../../assets/art/mode_pts.jpg")),
             replay: load_pair(ctx, "mode_replay", include_bytes!("../../assets/art/mode_replay.jpg")),
+            pts_wide: pic!(ctx, "mode_pts_wide"),
         }
     }
 
@@ -211,6 +214,7 @@ mod tests {
             ("crest", &include_bytes!("../../assets/art/crest.jpg")[..]),
             ("mode_pts", &include_bytes!("../../assets/art/mode_pts.jpg")[..]),
             ("mode_replay", &include_bytes!("../../assets/art/mode_replay.jpg")[..]),
+            ("mode_pts_wide", &include_bytes!("../../assets/art/mode_pts_wide.jpg")[..]),
         ] {
             let i = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(i.width() >= 80 && i.height() >= 80, "{name}");
@@ -226,7 +230,7 @@ mod tests {
             let g = super::greyscale(&i);
             assert_eq!(g.dimensions(), i.dimensions());
             assert!(g.pixels().all(|p| p.0[0] == p.0[1] && p.0[1] == p.0[2]));
-            // and the colour one has colour in it (an ember or a teal picture)
+            // and the colour one has colour in it
             assert!(i.pixels().any(|p| p.0[0].abs_diff(p.0[2]) > 60));
         }
     }
