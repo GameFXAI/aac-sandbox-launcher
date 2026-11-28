@@ -582,11 +582,32 @@ pub fn blocked_message(running: &[String]) -> String {
     format!("Close the AA Classic game first ({}). Both games can't run at once; AA Classic's launcher can stay open.", running.join(", "))
 }
 
+/// The longest client folder (the one holding binNext) AA Classic's own exe starts from: one character more and it
+/// stops at once with 0xc0000417 (an invalid CRT parameter), the stock exe and ours alike (measured 2026-11-28 on
+/// build 58e29a18d1cb: 132 starts, 133 does not). The usual folder, `%LOCALAPPDATA%\AAEmuSandbox\client`, is about 43
+/// characters plus the Windows user name.
+pub const MAX_CLIENT_DIR: usize = 132;
+
+/// Why the client cannot start from this folder, when it is too deep.
+pub fn too_deep(client: &Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    let n = client.as_os_str().encode_wide().count();
+    (n > MAX_CLIENT_DIR).then(|| {
+        format!(
+            "The game cannot start from {} ({n} characters: AA Classic stops at once past {MAX_CLIENT_DIR}). Give AA Replay a shorter data folder.",
+            client.display()
+        )
+    })
+}
+
 /// Starts our client. Refuses when the live AA Classic game is running, or the copy is not ready.
 pub fn play(paths: &Paths, aac: Option<&AacInstall>, mode: Mode, l: &Launch) -> Result<Child, String> {
     let running = blocking_processes(paths, aac.map(AacInstall::root));
     if !running.is_empty() {
         return Err(blocked_message(&running));
+    }
+    if let Some(why) = too_deep(&paths.client()) {
+        return Err(why);
     }
     let st = status(paths, aac, mode);
     if st != State::Ready {
@@ -742,6 +763,19 @@ fn no_crash_dialogs() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_client_folder_too_deep_for_aa_classic_is_said_before_the_start() {
+        use super::{too_deep, MAX_CLIENT_DIR};
+        use std::path::PathBuf;
+        // the usual place, even for a long Windows user name
+        assert_eq!(too_deep(&PathBuf::from(r"C:\Users\Christopher-Vanderbilt\AppData\Local\AAEmuSandbox\client")), None);
+        let at = |n: usize| PathBuf::from(format!(r"D:\{}\client", "ë".repeat(n - r"D:\\client".len())));
+        assert_eq!(at(MAX_CLIENT_DIR).as_os_str().len() > MAX_CLIENT_DIR, true, "ë is two bytes: the count is Windows' own, in UTF-16 characters");
+        assert_eq!(too_deep(&at(MAX_CLIENT_DIR)), None);
+        let why = too_deep(&at(MAX_CLIENT_DIR + 1)).unwrap();
+        assert!(why.contains("133 characters") && why.contains("shorter data folder"), "{why}");
+    }
+
     #[test]
     fn only_the_live_game_blocks_our_client() {
         use super::blocks;
