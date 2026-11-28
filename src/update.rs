@@ -33,7 +33,8 @@ use std::time::Duration;
 /// The public key updates must be signed with (hex). The private key is the owner's and is in no repository.
 pub const UPDATE_KEY: &str = "fef8a3544a2b38be22877cf633804ed61c614aacd6d9ea32bd5dd0ca317b70cc";
 /// Where the manifest is (static files on the arena box, served by Caddy without redirects).
-pub const MANIFEST_URL: &str = "https://77-42-46-123.sslip.io/launcher/manifest.json";
+/// The same file is served under the sslip name (hosted::FALLBACK), which is asked when the domain can't be reached.
+pub const MANIFEST_URL: &str = "https://aa-replay.com/launcher/manifest.json";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MAX_MANIFEST: u64 = 1 << 20;
@@ -98,7 +99,8 @@ pub(crate) fn fetch(url: &str, limit: u64) -> Result<Vec<u8>, String> {
         return Err("updates are only fetched over https".into());
     }
     let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout_read(Duration::from_secs(60)).redirects(0).user_agent("aaemu-sandbox-launcher").build();
-    let r = agent.get(url).call().map_err(|e| match e {
+    // the hosted server's other name when this one can't be reached (hosted.rs); the signature checks are the same
+    let r = crate::hosted::call(url, |u| agent.get(u).call()).map_err(|e| match e {
         ureq::Error::Status(code, _) => format!("the update host answered {code}"),
         e => format!("the update host could not be reached: {e}"),
     })?;

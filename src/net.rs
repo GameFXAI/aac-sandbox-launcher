@@ -68,7 +68,12 @@ impl Server {
         if host.parse::<IpAddr>().is_ok() {
             return Ok(host.clone());
         }
-        let mut found: Vec<IpAddr> = (host.as_str(), 0u16).to_socket_addrs().map_err(|e| format!("cannot find {host}: {e}"))?.map(|a| a.ip()).collect();
+        // the hosted server's other name when this one can't be looked up (both name the same box: hosted.rs)
+        let looked_up = (host.as_str(), 0u16).to_socket_addrs().or_else(|e| match crate::hosted::other_host(host) {
+            Some(other) => (other, 0u16).to_socket_addrs().map_err(|_| e),
+            None => Err(e),
+        });
+        let mut found: Vec<IpAddr> = looked_up.map_err(|e| format!("cannot find {host}: {e}"))?.map(|a| a.ip()).collect();
         found.sort_by_key(|a| !a.is_ipv4()); // the client is IPv4 only
         match found.first() {
             Some(a) if a.is_ipv4() => Ok(a.to_string()),
@@ -178,6 +183,17 @@ pub(crate) fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).redirects(0).build()
 }
 
+/// POSTs `body` as JSON to `url`; on the hosted server, again under its other name when this one can't be reached
+/// (hosted.rs: only when nothing reached the server, so nothing is sent twice).
+fn post_json(agent: &ureq::Agent, url: &str, body: &serde_json::Value) -> Result<ureq::Response, ureq::Error> {
+    crate::hosted::call(url, |u| agent.post(u).send_json(body))
+}
+
+/// GETs `url`, under the hosted server's other name too when this one can't be reached.
+fn get(agent: &ureq::Agent, url: &str) -> Result<ureq::Response, ureq::Error> {
+    crate::hosted::call(url, |u| agent.get(u).call())
+}
+
 fn failed(e: ureq::Error) -> String {
     match e {
         ureq::Error::Status(404, _) => "this server has no account API".into(),
@@ -195,7 +211,7 @@ fn api_url(server: &Server) -> Result<&str, String> {
 }
 
 pub fn info(server: &Server) -> Result<Info, String> {
-    let r = agent().get(&format!("{}/api/info", api_url(server)?)).call().map_err(failed)?;
+    let r = get(&agent(), &format!("{}/api/info", api_url(server)?)).map_err(failed)?;
     r.into_json().map_err(|e| format!("the server's answer was not understood: {e}"))
 }
 
@@ -205,7 +221,7 @@ pub const NO_SUCH_PACK: &str = "the server does not have the addon pack it names
 /// Downloads the server's addon pack with this id (addons.rs checks it before anything is written).
 pub fn pack(server: &Server, id: &str) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let r = ureq::AgentBuilder::new().timeout(Duration::from_secs(120)).redirects(0).build().get(&format!("{}/api/packs/{id}", api_url(server)?)).call().map_err(|e| match e {
+    let r = get(&ureq::AgentBuilder::new().timeout(Duration::from_secs(120)).redirects(0).build(), &format!("{}/api/packs/{id}", api_url(server)?)).map_err(|e| match e {
         ureq::Error::Status(404, _) => NO_SUCH_PACK.to_string(),
         e => failed(e),
     })?;
@@ -224,7 +240,7 @@ pub fn signup(server: &Server, username: &str, password: &str, invite: &str) -> 
         username: String,
     }
     let body = serde_json::json!({ "username": username.trim(), "password": password.trim(), "invite": invite.trim() });
-    let r = agent().post(&format!("{}/api/signup", api_url(server)?)).send_json(body).map_err(failed)?;
+    let r = post_json(&agent(), &format!("{}/api/signup", api_url(server)?), &body).map_err(failed)?;
     r.into_json::<Made>().map(|m| m.username).map_err(|e| format!("the server's answer was not understood: {e}"))
 }
 
@@ -233,7 +249,7 @@ pub fn login(server: &Server, username: &str, cred: Cred, remember: bool) -> Res
     let device = std::env::var("COMPUTERNAME").unwrap_or_default();
     let mut body = serde_json::json!({ "username": username.trim(), "remember": remember, "device": device });
     cred.put(&mut body);
-    let r = agent().post(&format!("{}/api/login", api_url(server)?)).send_json(body).map_err(failed)?;
+    let r = post_json(&agent(), &format!("{}/api/login", api_url(server)?), &body).map_err(failed)?;
     let mut t: Ticket = r.into_json().map_err(|e| format!("the server's answer was not understood: {e}"))?;
     t.launch = t.launch.filter(QuickLaunch::usable);
     if !crate::core::valid_token(&t.ticket) {
@@ -247,7 +263,7 @@ pub fn login(server: &Server, username: &str, cred: Cred, remember: bool) -> Res
 
 /// Ends a remembered sign-in on the server ("sign out").
 pub fn logout(server: &Server, session: &str) -> Result<(), String> {
-    agent().post(&format!("{}/api/logout", api_url(server)?)).send_json(serde_json::json!({ "session": session })).map_err(failed)?;
+    post_json(&agent(), &format!("{}/api/logout", api_url(server)?), &serde_json::json!({ "session": session })).map_err(failed)?;
     Ok(())
 }
 
@@ -262,8 +278,8 @@ pub fn report(server: &Server, username: &str, session: Option<&str>, text: &str
         "username": username, "session": session.unwrap_or(""), "text": text,
         "launcherLog": launcher_log, "clientLog": client_log, "version": crate::update::VERSION,
     });
-    let r = ureq::AgentBuilder::new().timeout(Duration::from_secs(60)).redirects(0).build()
-        .post(&format!("{}/api/report", api_url(server)?)).send_json(body).map_err(|e| match e {
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(60)).redirects(0).build();
+    let r = post_json(&agent, &format!("{}/api/report", api_url(server)?), &body).map_err(|e| match e {
             ureq::Error::Status(404, _) => "this server takes no reports".to_string(),
             e => failed(e),
         })?;
@@ -283,7 +299,7 @@ pub fn transfer(server: &Server, username: &str, cred: Cred, payload: &serde_jso
     let mut body = payload.clone();
     body["username"] = username.into();
     cred.put(&mut body);
-    let r = agent().post(&format!("{}/api/transfer", api_url(server)?)).send_json(body).map_err(|e| match e {
+    let r = post_json(&agent(), &format!("{}/api/transfer", api_url(server)?), &body).map_err(|e| match e {
         ureq::Error::Status(404, _) => "this server does not take transfers yet".to_string(),
         e => failed(e),
     })?;
@@ -296,8 +312,8 @@ pub fn upload_replay(server: &Server, username: &str, cred: Cred, fight: &[u8]) 
     use base64::Engine;
     let mut body = serde_json::json!({ "username": username, "fight": base64::engine::general_purpose::STANDARD.encode(fight) });
     cred.put(&mut body);
-    ureq::AgentBuilder::new().timeout(Duration::from_secs(60)).redirects(0).build()
-        .post(&format!("{}/api/replays", api_url(server)?)).send_json(body).map_err(|e| match e {
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(60)).redirects(0).build();
+    post_json(&agent, &format!("{}/api/replays", api_url(server)?), &body).map_err(|e| match e {
             ureq::Error::Status(404, _) => "this server does not take recordings yet".to_string(),
             e => failed(e),
         })?;
@@ -311,7 +327,7 @@ pub fn upload_picture(server: &Server, username: &str, cred: Cred, sha: &str, jp
     use base64::Engine;
     let mut body = serde_json::json!({ "username": username, "sha": sha, "jpeg": base64::engine::general_purpose::STANDARD.encode(jpeg) });
     cred.put(&mut body);
-    match agent().post(&format!("{}/api/replays/thumb", api_url(server)?)).send_json(body) {
+    match post_json(&agent(), &format!("{}/api/replays/thumb", api_url(server)?), &body) {
         Ok(_) => Ok(true),
         Err(ureq::Error::Status(404, _)) => Ok(false),
         Err(e) => Err(failed(e)),
@@ -328,7 +344,7 @@ pub fn picture(server: &Server, path: &str, username: &str, cred: Cred, fields: 
         }
     }
     cred.put(&mut body);
-    match agent().post(&format!("{}/api{path}", api_url(server)?)).send_json(body) {
+    match post_json(&agent(), &format!("{}/api{path}", api_url(server)?), &body) {
         Ok(r) => {
             let mut b = Vec::new();
             r.into_reader().take(256 * 1024).read_to_end(&mut b).map_err(|e| format!("the picture did not arrive: {e}"))?;
@@ -434,7 +450,7 @@ impl Library {
 pub fn list_replays(server: &Server, username: &str, cred: Cred) -> Result<Library, String> {
     let mut body = serde_json::json!({ "username": username });
     cred.put(&mut body);
-    let r = agent().post(&format!("{}/api/replays/list", api_url(server)?)).send_json(body).map_err(|e| match e {
+    let r = post_json(&agent(), &format!("{}/api/replays/list", api_url(server)?), &body).map_err(|e| match e {
         ureq::Error::Status(404, _) => "this server has no replay library yet".to_string(),
         e => failed(e),
     })?;
@@ -446,7 +462,7 @@ pub fn list_replays(server: &Server, username: &str, cred: Cred) -> Result<Libra
 pub fn delete_replay(server: &Server, username: &str, cred: Cred, n: i32) -> Result<(), String> {
     let mut body = serde_json::json!({ "username": username, "n": n });
     cred.put(&mut body);
-    agent().post(&format!("{}/api/replays/delete", api_url(server)?)).send_json(body).map_err(|e| match e {
+    post_json(&agent(), &format!("{}/api/replays/delete", api_url(server)?), &body).map_err(|e| match e {
         ureq::Error::Status(404, r) => match r.into_json::<Failure>().unwrap_or_default().error.as_str() {
             "NoSuchReplay" => explain("NoSuchReplay"),
             _ => "this server has no replay library yet".to_string(),
@@ -463,7 +479,7 @@ pub fn delete_replay(server: &Server, username: &str, cred: Cred, n: i32) -> Res
 pub fn watch_replay(server: &Server, username: &str, cred: Cred, n: i32) -> Result<(), String> {
     let mut body = serde_json::json!({ "username": username, "n": n });
     cred.put(&mut body);
-    agent().post(&format!("{}/api/replays/watch", api_url(server)?)).send_json(body).map_err(|e| match e {
+    post_json(&agent(), &format!("{}/api/replays/watch", api_url(server)?), &body).map_err(|e| match e {
         ureq::Error::Status(404, r) => match r.into_json::<Failure>().unwrap_or_default().error.as_str() {
             "NoSuchReplay" => explain("NoSuchReplay"),
             _ => "this server cannot start a replay at the login yet".to_string(),
@@ -485,7 +501,7 @@ pub fn watch_share(server: &Server, username: &str, cred: Cred, share: i64) -> R
     }
     let mut body = serde_json::json!({ "username": username, "share": share });
     cred.put(&mut body);
-    let r = agent().post(&format!("{}/api/shares/watch", api_url(server)?)).send_json(body).map_err(|e| match e {
+    let r = post_json(&agent(), &format!("{}/api/shares/watch", api_url(server)?), &body).map_err(|e| match e {
         ureq::Error::Status(404, r) => match r.into_json::<Failure>().unwrap_or_default().error.as_str() {
             "NoSuchShare" => explain("NoSuchShare"),
             _ => "this server has no shares yet".to_string(),
@@ -587,7 +603,7 @@ pub fn session_start(server: &Server, username: &str, cred: Cred, sha256: &str, 
     }
     cred.put(&mut body);
     let base = api_url(server).map_err(SessionErr::Later)?;
-    let r = agent().post(&format!("{base}/api/sessions/start")).send_json(body).map_err(session_failed)?;
+    let r = post_json(&agent(), &format!("{base}/api/sessions/start"), &body).map_err(session_failed)?;
     let s: SessionStart = r.into_json().map_err(not_understood)?;
     if !s.already && (s.upload.is_empty() || s.part_bytes == 0) {
         return Err(not_understood("no upload in it"));
@@ -629,7 +645,7 @@ fn part_agent() -> ureq::Agent {
 /// PUTs one part's bytes to the address start gave (no credentials: the address is the grant).
 pub fn session_put_part(server: &Server, url: &str, bytes: &[u8]) -> Result<(), SessionErr> {
     let to = part_url(server, url).map_err(SessionErr::Later)?;
-    part_agent().put(&to).set("Content-Type", "application/octet-stream").send_bytes(bytes).map_err(|e| match e {
+    crate::hosted::call(&to, |u| part_agent().put(u).set("Content-Type", "application/octet-stream").send_bytes(bytes)).map_err(|e| match e {
         ureq::Error::Status(code, _) => SessionErr::Later(format!("the session store refused a part ({code}): it is sent again next time")),
         ureq::Error::Transport(t) => SessionErr::Later(format!("cannot reach the session store: {t}")),
     })?;
@@ -647,8 +663,8 @@ pub fn session_finish(server: &Server, username: &str, cred: Cred, upload: &str)
     let mut body = serde_json::json!({ "username": username, "upload": upload });
     cred.put(&mut body);
     let base = api_url(server).map_err(SessionErr::Later)?;
-    let r = ureq::AgentBuilder::new().timeout(Duration::from_secs(120)).redirects(0).build()
-        .post(&format!("{base}/api/sessions/finish")).send_json(body).map_err(session_failed)?;
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(120)).redirects(0).build();
+    let r = post_json(&agent, &format!("{base}/api/sessions/finish"), &body).map_err(session_failed)?;
     let f: Finished = r.into_json().map_err(not_understood)?;
     if !f.accepted {
         return Err(SessionErr::Later("the server did not take the session yet".into()));
@@ -660,7 +676,7 @@ pub fn session_finish(server: &Server, username: &str, cred: Cred, upload: &str)
 pub fn delete_session(server: &Server, username: &str, cred: Cred, n: i32) -> Result<(), String> {
     let mut body = serde_json::json!({ "username": username, "n": n });
     cred.put(&mut body);
-    agent().post(&format!("{}/api/sessions/delete", api_url(server)?)).send_json(body).map_err(|e| match e {
+    post_json(&agent(), &format!("{}/api/sessions/delete", api_url(server)?), &body).map_err(|e| match e {
         ureq::Error::Status(404, r) => match r.into_json::<Failure>().unwrap_or_default().error.as_str() {
             "NoSuchSession" => explain("NoSuchSession"),
             _ => "this server does not keep whole sessions yet".to_string(),
@@ -680,7 +696,7 @@ pub fn watch_session(server: &Server, username: &str, cred: Cred, n: i32) -> Res
     }
     let mut body = serde_json::json!({ "username": username, "n": n });
     cred.put(&mut body);
-    let r = agent().post(&format!("{}/api/sessions/watch", api_url(server)?)).send_json(body).map_err(|e| match e {
+    let r = post_json(&agent(), &format!("{}/api/sessions/watch", api_url(server)?), &body).map_err(|e| match e {
         ureq::Error::Status(404, r) => match r.into_json::<Failure>().unwrap_or_default().error.as_str() {
             "NoSuchSession" => explain("NoSuchSession"),
             _ => "this server cannot start a session at the login yet".to_string(),

@@ -242,7 +242,7 @@ fn call<T: DeserializeOwned>(server: &Server, path: &str, username: &str, cred: 
         }
     }
     cred.put(&mut body);
-    let r = crate::net::agent().post(&format!("{url}/api{path}")).send_json(body).map_err(refused)?;
+    let r = crate::hosted::call(&format!("{url}/api{path}"), |u| crate::net::agent().post(u).send_json(&body)).map_err(refused)?;
     r.into_json().map_err(|e| format!("the server's answer was not understood: {e}"))
 }
 

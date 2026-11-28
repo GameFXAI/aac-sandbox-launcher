@@ -163,8 +163,10 @@ impl Config {
     }
 }
 
-/// The hosted arena every launcher plays on (account API over HTTPS; the game ports are on the same box).
-pub const DEFAULT_SERVER: &str = "https://77-42-46-123.sslip.io";
+/// The hosted arena every launcher plays on (account API over HTTPS; the game ports are on the same box). The box
+/// answers under its sslip name too (hosted::FALLBACK), which every request goes over to when the domain can't be
+/// reached.
+pub const DEFAULT_SERVER: &str = crate::hosted::DOMAIN;
 
 /// The server this launcher talks to. Players never choose it: always the arena box. For development only, the
 /// environment variable AAEMU_SANDBOX_SERVER points it elsewhere (a link, or a bare address like 127.0.0.1); there is
@@ -801,7 +803,7 @@ mod tests {
     fn a_new_launcher_points_at_the_hosted_arena() {
         let cfg = super::Config::default();
         let s = crate::net::Server::parse(&cfg.login_ip).unwrap();
-        assert!(matches!(s, crate::net::Server::Api { ref host, .. } if host == "77-42-46-123.sslip.io"));
+        assert!(matches!(s, crate::net::Server::Api { ref host, .. } if host == "aa-replay.com"));
     }
 
     #[test]

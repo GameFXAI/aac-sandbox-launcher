@@ -21,7 +21,7 @@ param(
     [string]$KeyFile,
     [switch]$NoAuthenticode,
     [string]$TestPfx,
-    [string]$BaseUrl = 'https://77-42-46-123.sslip.io/launcher'
+    [string]$BaseUrl = 'https://aa-replay.com/launcher'
 )
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path

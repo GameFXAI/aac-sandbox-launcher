@@ -18,6 +18,17 @@ Everything else (install mode, client builds, game download, bringing settings) 
 There is no server choice: the launcher always plays on the arena box (`core::DEFAULT_SERVER`); an address saved by
 an older launcher is ignored. For development only, the environment variable `AAEMU_SANDBOX_SERVER` (a link or a
 bare address such as `127.0.0.1`) points it elsewhere, and `play --server` does the same on the command line.
+
+**Two names, one box (since 0.3.7).** The arena box is `https://aa-replay.com`, and the same site and files answer
+under its sslip name `https://77-42-46-123.sslip.io`, which launchers up to 0.3.6 have built in and which stays for
+good. Sign-in, the Library, uploads, the update, recorder and art manifests and their downloads, and the game's
+address all ask the domain first. When the domain can't be reached (the name is not found, no connection, or the TLS
+handshake fails: nothing reached the server), the same request goes to the sslip name, and the name that answered
+goes first for the rest of the run (hosted.rs). An HTTP answer, even an error, is never retried. Only these two
+built-in names are swapped; signatures are checked exactly as before. For checking the fallback,
+`AAREPLAY_DOMAIN_AT=https://aa-replay.invalid` sends what is meant for the domain to an address that can't be found;
+`cargo test live_on -- --ignored` (with `AAREPLAY_CHECK_USER` and `AAREPLAY_CHECK_PASSWORD`) signs in and fetches
+every manifest and the art pack on the real box.
 **Report a problem** (top bar) sends what the tester writes, plus the tail of `launcher.log` and the game's
 `ArcheAge.log` (long hex runs, such as sign-in tokens, are blanked), to the server's account API. When that fails,
 it saves the report as a file and opens its folder, so it can be sent by hand.
@@ -148,7 +159,7 @@ Before every play the launcher puts the AA REPLAY pictures in its own copy of th
 login logo and server-select and rating backgrounds, the loading bar, the intro movie, the startup splash and the
 window icon (art.rs). AA Classic's folder is never touched.
 
-- **Where it comes from.** `https://77-42-46-123.sslip.io/launcher/art/art.json` names the art pack (id, size,
+- **Where it comes from.** `https://aa-replay.com/launcher/art/art.json` (or the sslip name, see above) names the art pack (id, size,
   SHA-256). It is signed with the same key as the launcher's own updates (`art.json.sig`), so a pack nobody signed is
   never used. The pack (about 12 MB) is downloaded once, checked, and kept in `<data>rt`; when the host can't be
   reached, the kept one is used.

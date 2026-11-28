@@ -29,7 +29,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Where the signed recorder manifest is (static files on the arena box, like the self-update manifest).
-pub const RECORDER_MANIFEST: &str = "https://77-42-46-123.sslip.io/launcher/recorder/recorder.json";
+pub const RECORDER_MANIFEST: &str = "https://aa-replay.com/launcher/recorder/recorder.json";
 const MAGIC: &[u8; 8] = b"AAREC01\n";
 const MAX_PACK: u64 = 128 << 20;
 const MAX_UNPACKED: u64 = 512 << 20;

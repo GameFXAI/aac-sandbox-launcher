@@ -53,7 +53,7 @@ fn words(side: Side) -> (&'static str, &'static str) {
     }
 }
 
-/// The host of a server link, for saying where PTS is ("77-42-46-123.sslip.io").
+/// The host of a server link, for saying where PTS is ("aa-replay.com").
 pub fn host_of(link: &str) -> &str {
     let t = link.trim();
     let t = t.strip_prefix("https://").or_else(|| t.strip_prefix("http://")).unwrap_or(t);
@@ -246,6 +246,6 @@ mod tests {
     fn the_pts_server_is_named_by_its_host() {
         assert_eq!(super::host_of("https://77-42-46-123.sslip.io"), "77-42-46-123.sslip.io");
         assert_eq!(super::host_of("http://127.0.0.1:1238/"), "127.0.0.1:1238");
-        assert_eq!(super::host_of(crate::core::DEFAULT_SERVER), "77-42-46-123.sslip.io");
+        assert_eq!(super::host_of(crate::core::DEFAULT_SERVER), "aa-replay.com");
     }
 }

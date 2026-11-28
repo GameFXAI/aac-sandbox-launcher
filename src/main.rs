@@ -10,6 +10,7 @@ mod core;
 mod find;
 mod firstrun;
 mod gui;
+mod hosted;
 mod install;
 mod integrity;
 mod ldb;

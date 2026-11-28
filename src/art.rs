@@ -36,7 +36,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Where the signed art manifest is (static files on the arena box, like the self-update manifest).
-pub const ART_MANIFEST: &str = "https://77-42-46-123.sslip.io/launcher/art/art.json";
+/// (Under the sslip name too, asked when the domain can't be reached: hosted.rs.)
+pub const ART_MANIFEST: &str = "https://aa-replay.com/launcher/art/art.json";
 const MAGIC: &[u8; 8] = b"AAART01\n";
 const MAX_PACK: u64 = 256 << 20;
 const LOADER: &str = "version.dll";
@@ -468,7 +469,7 @@ fn apply_art(paths: &Paths, pack: &Pack, required: bool) -> Result<Option<String
 
 /// Hosted Replay requires a fully applied, signed art pack before requesting a ticket.
 pub fn before_play(paths: &Paths, server: &crate::net::Server) -> Result<Option<String>, String> {
-    if !matches!(server, crate::net::Server::Api { url, .. } if url.eq_ignore_ascii_case(crate::core::DEFAULT_SERVER)) {
+    if !matches!(server, crate::net::Server::Api { url, .. } if crate::hosted::is_hosted(url)) {
         return Ok(ensure(paths));
     }
     let result = (|| {
